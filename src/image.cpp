@@ -212,7 +212,11 @@ bool imp(uint8_t* base) {
             return false;
         }
         void* wrapped = reinterpret_cast<void*>(addr);
-        bool is_hooked = probes::hook(it.symbol, reinterpret_cast<void*>(addr), &wrapped);
+        bool skip_iat_hook = config::iat_clean() &&
+            (std::strcmp(it.symbol, "VirtualQuery") == 0 ||
+             std::strcmp(it.symbol, "VirtualQueryEx") == 0 ||
+             std::strcmp(it.symbol, "GetThreadContext") == 0);
+        bool is_hooked = !skip_iat_hook && probes::hook(it.symbol, reinterpret_cast<void*>(addr), &wrapped);
         uintptr_t val = reinterpret_cast<uintptr_t>(wrapped);
         if (is_hooked && pad_off + 16 <= profile::TEXT_PAD) {
             uint8_t* stub = pad_base + pad_off;

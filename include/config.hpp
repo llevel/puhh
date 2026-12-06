@@ -20,6 +20,7 @@ inline constexpr bool TLS_ENABLE = true;
 inline constexpr bool VIOLATION_ENABLE = true;
 inline constexpr bool STATUS_FILE = true;
 inline constexpr bool MULTI_INSTANCE = true;
+inline constexpr bool IAT_CLEAN = true;
 
 inline constexpr wchar_t MODULE_DLL[] = L"module.dll";
 inline constexpr wchar_t INI_FILE[] = L"emu.ini";
@@ -45,6 +46,7 @@ bool load_module();
 bool stealth();
 bool status_file();
 bool multi_instance();
+bool iat_clean();
 const wchar_t* module_dll();
 const wchar_t* self_dll_name();
 bool has_hwid_seed();
