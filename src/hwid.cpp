@@ -457,7 +457,16 @@ bool selftest(uint8_t* base) {
     if (!config::rand_hwid()) return true;
     if (!base || profile::DEVICE_IO_RVA == 0) return false;
     auto* slot = reinterpret_cast<const uintptr_t*>(base + profile::DEVICE_IO_RVA);
-    return *slot == reinterpret_cast<uintptr_t>(&hook_device_io);
+    uintptr_t val = *slot;
+    uintptr_t want = reinterpret_cast<uintptr_t>(&hook_device_io);
+    if (val == want) return true;
+    const auto* stub = reinterpret_cast<const uint8_t*>(val);
+    if (val > 0x10000 && stub[0] == 0x48 && stub[1] == 0xB8 && stub[10] == 0xFF && stub[11] == 0xE0) {
+        uintptr_t target = 0;
+        std::memcpy(&target, stub + 2, sizeof(target));
+        return target == want;
+    }
+    return false;
 }
 
 uintptr_t wrap_import(const char* symbol, uintptr_t real) {

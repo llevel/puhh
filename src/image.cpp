@@ -186,6 +186,8 @@ bool imp(uint8_t* base) {
     const char* last = nullptr;
     HMODULE module = nullptr;
     bool skip = false;
+    uint8_t* pad_base = base + profile::TEXT_RVA + profile::TEXT_VSIZE;
+    size_t pad_off = 0;
 
     for (size_t i = 0; i < profile::IMPORT_COUNT; ++i) {
         const auto& it = profile::IMPORTS[i];
@@ -210,8 +212,16 @@ bool imp(uint8_t* base) {
             return false;
         }
         void* wrapped = reinterpret_cast<void*>(addr);
-        probes::hook(it.symbol, reinterpret_cast<void*>(addr), &wrapped);
+        bool is_hooked = probes::hook(it.symbol, reinterpret_cast<void*>(addr), &wrapped);
         uintptr_t val = reinterpret_cast<uintptr_t>(wrapped);
+        if (is_hooked && pad_off + 16 <= profile::TEXT_PAD) {
+            uint8_t* stub = pad_base + pad_off;
+            auto jmp = util::jmp_abs(wrapped);
+            if (util::wr(stub, jmp.data(), jmp.size(), PAGE_EXECUTE_READ) && util::cfg(stub)) {
+                val = reinterpret_cast<uintptr_t>(stub);
+                pad_off += 16;
+            }
+        }
         if (!util::poke(base + it.slot_rva, reinterpret_cast<const uint8_t*>(&val), sizeof(val))) {
             detlog::fatal_fmt("FAIL imp poke %s!%s rva=0x%X", it.module, it.symbol, it.slot_rva);
             return false;
