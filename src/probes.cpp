@@ -37,6 +37,12 @@ using CreateEventAFn = HANDLE(WINAPI*)(LPSECURITY_ATTRIBUTES, BOOL, BOOL, LPCSTR
 using CreateEventWFn = HANDLE(WINAPI*)(LPSECURITY_ATTRIBUTES, BOOL, BOOL, LPCWSTR);
 using CreateMutexAFn = HANDLE(WINAPI*)(LPSECURITY_ATTRIBUTES, BOOL, LPCSTR);
 using CreateMutexWFn = HANDLE(WINAPI*)(LPSECURITY_ATTRIBUTES, BOOL, LPCWSTR);
+using CreateSyncExAFn = HANDLE(WINAPI*)(LPSECURITY_ATTRIBUTES, LPCSTR, DWORD, DWORD);
+using CreateSyncExWFn = HANDLE(WINAPI*)(LPSECURITY_ATTRIBUTES, LPCWSTR, DWORD, DWORD);
+using CreateMapAFn = HANDLE(WINAPI*)(HANDLE, LPSECURITY_ATTRIBUTES, DWORD, DWORD, DWORD, LPCSTR);
+using CreateMapWFn = HANDLE(WINAPI*)(HANDLE, LPSECURITY_ATTRIBUTES, DWORD, DWORD, DWORD, LPCWSTR);
+using OpenSyncAFn = HANDLE(WINAPI*)(DWORD, BOOL, LPCSTR);
+using OpenSyncWFn = HANDLE(WINAPI*)(DWORD, BOOL, LPCWSTR);
 using CapBtFn = USHORT(WINAPI*)(ULONG, ULONG, PVOID*, PULONG);
 using Tick64Fn = ULONGLONG(WINAPI*)();
 using QpcFn = BOOL(WINAPI*)(LARGE_INTEGER*);
@@ -90,6 +96,18 @@ std::atomic<void*> g_create_ev_a{nullptr};
 std::atomic<void*> g_create_ev_w{nullptr};
 std::atomic<void*> g_create_mtx_a{nullptr};
 std::atomic<void*> g_create_mtx_w{nullptr};
+std::atomic<void*> g_create_ev_exa{nullptr};
+std::atomic<void*> g_create_ev_exw{nullptr};
+std::atomic<void*> g_create_mtx_exa{nullptr};
+std::atomic<void*> g_create_mtx_exw{nullptr};
+std::atomic<void*> g_create_map_a{nullptr};
+std::atomic<void*> g_create_map_w{nullptr};
+std::atomic<void*> g_open_ev_a{nullptr};
+std::atomic<void*> g_open_ev_w{nullptr};
+std::atomic<void*> g_open_mtx_a{nullptr};
+std::atomic<void*> g_open_mtx_w{nullptr};
+std::atomic<void*> g_open_map_a{nullptr};
+std::atomic<void*> g_open_map_w{nullptr};
 std::atomic<void*> g_capbt{nullptr};
 std::atomic<void*> g_tick{nullptr};
 std::atomic<void*> g_qpc{nullptr};
@@ -498,44 +516,116 @@ bool is_singleton_name_w(const wchar_t* name) {
     return std::wcsstr(name, L"ROBLOX_singleton") != nullptr;
 }
 
+const char* isolate_name_a(const char* name, char (&buf)[128]) {
+    if (config::multi_instance() && is_singleton_name_a(name)) {
+        std::snprintf(buf, sizeof(buf), "%s_%lu", name, GetCurrentProcessId());
+        return buf;
+    }
+    return name;
+}
+
+const wchar_t* isolate_name_w(const wchar_t* name, wchar_t (&buf)[128]) {
+    if (config::multi_instance() && is_singleton_name_w(name)) {
+        swprintf_s(buf, L"%s_%lu", name, GetCurrentProcessId());
+        return buf;
+    }
+    return name;
+}
+
 HANDLE WINAPI create_event_a(LPSECURITY_ATTRIBUTES sa, BOOL manual, BOOL initial, LPCSTR name) {
     auto fn = reinterpret_cast<CreateEventAFn>(g_create_ev_a.load(std::memory_order_acquire));
     char buf[128]{};
-    if (config::multi_instance() && is_singleton_name_a(name)) {
-        std::snprintf(buf, sizeof(buf), "%s_%lu", name, GetCurrentProcessId());
-        name = buf;
-    }
-    return fn ? fn(sa, manual, initial, name) : nullptr;
+    return fn ? fn(sa, manual, initial, isolate_name_a(name, buf)) : nullptr;
 }
 
 HANDLE WINAPI create_event_w(LPSECURITY_ATTRIBUTES sa, BOOL manual, BOOL initial, LPCWSTR name) {
     auto fn = reinterpret_cast<CreateEventWFn>(g_create_ev_w.load(std::memory_order_acquire));
     wchar_t buf[128]{};
-    if (config::multi_instance() && is_singleton_name_w(name)) {
-        swprintf_s(buf, L"%s_%lu", name, GetCurrentProcessId());
-        name = buf;
-    }
-    return fn ? fn(sa, manual, initial, name) : nullptr;
+    return fn ? fn(sa, manual, initial, isolate_name_w(name, buf)) : nullptr;
 }
 
 HANDLE WINAPI create_mutex_a(LPSECURITY_ATTRIBUTES sa, BOOL owner, LPCSTR name) {
     auto fn = reinterpret_cast<CreateMutexAFn>(g_create_mtx_a.load(std::memory_order_acquire));
     char buf[128]{};
-    if (config::multi_instance() && is_singleton_name_a(name)) {
-        std::snprintf(buf, sizeof(buf), "%s_%lu", name, GetCurrentProcessId());
-        name = buf;
-    }
-    return fn ? fn(sa, owner, name) : nullptr;
+    return fn ? fn(sa, owner, isolate_name_a(name, buf)) : nullptr;
 }
 
 HANDLE WINAPI create_mutex_w(LPSECURITY_ATTRIBUTES sa, BOOL owner, LPCWSTR name) {
     auto fn = reinterpret_cast<CreateMutexWFn>(g_create_mtx_w.load(std::memory_order_acquire));
     wchar_t buf[128]{};
-    if (config::multi_instance() && is_singleton_name_w(name)) {
-        swprintf_s(buf, L"%s_%lu", name, GetCurrentProcessId());
-        name = buf;
-    }
-    return fn ? fn(sa, owner, name) : nullptr;
+    return fn ? fn(sa, owner, isolate_name_w(name, buf)) : nullptr;
+}
+
+HANDLE WINAPI create_event_exa(LPSECURITY_ATTRIBUTES sa, LPCSTR name, DWORD flags, DWORD access) {
+    auto fn = reinterpret_cast<CreateSyncExAFn>(g_create_ev_exa.load(std::memory_order_acquire));
+    char buf[128]{};
+    return fn ? fn(sa, isolate_name_a(name, buf), flags, access) : nullptr;
+}
+
+HANDLE WINAPI create_event_exw(LPSECURITY_ATTRIBUTES sa, LPCWSTR name, DWORD flags, DWORD access) {
+    auto fn = reinterpret_cast<CreateSyncExWFn>(g_create_ev_exw.load(std::memory_order_acquire));
+    wchar_t buf[128]{};
+    return fn ? fn(sa, isolate_name_w(name, buf), flags, access) : nullptr;
+}
+
+HANDLE WINAPI create_mutex_exa(LPSECURITY_ATTRIBUTES sa, LPCSTR name, DWORD flags, DWORD access) {
+    auto fn = reinterpret_cast<CreateSyncExAFn>(g_create_mtx_exa.load(std::memory_order_acquire));
+    char buf[128]{};
+    return fn ? fn(sa, isolate_name_a(name, buf), flags, access) : nullptr;
+}
+
+HANDLE WINAPI create_mutex_exw(LPSECURITY_ATTRIBUTES sa, LPCWSTR name, DWORD flags, DWORD access) {
+    auto fn = reinterpret_cast<CreateSyncExWFn>(g_create_mtx_exw.load(std::memory_order_acquire));
+    wchar_t buf[128]{};
+    return fn ? fn(sa, isolate_name_w(name, buf), flags, access) : nullptr;
+}
+
+HANDLE WINAPI create_map_a(HANDLE file, LPSECURITY_ATTRIBUTES sa, DWORD prot, DWORD hi, DWORD lo, LPCSTR name) {
+    auto fn = reinterpret_cast<CreateMapAFn>(g_create_map_a.load(std::memory_order_acquire));
+    char buf[128]{};
+    return fn ? fn(file, sa, prot, hi, lo, isolate_name_a(name, buf)) : nullptr;
+}
+
+HANDLE WINAPI create_map_w(HANDLE file, LPSECURITY_ATTRIBUTES sa, DWORD prot, DWORD hi, DWORD lo, LPCWSTR name) {
+    auto fn = reinterpret_cast<CreateMapWFn>(g_create_map_w.load(std::memory_order_acquire));
+    wchar_t buf[128]{};
+    return fn ? fn(file, sa, prot, hi, lo, isolate_name_w(name, buf)) : nullptr;
+}
+
+HANDLE WINAPI open_ev_a(DWORD access, BOOL inherit, LPCSTR name) {
+    auto fn = reinterpret_cast<OpenSyncAFn>(g_open_ev_a.load(std::memory_order_acquire));
+    char buf[128]{};
+    return fn ? fn(access, inherit, isolate_name_a(name, buf)) : nullptr;
+}
+
+HANDLE WINAPI open_ev_w(DWORD access, BOOL inherit, LPCWSTR name) {
+    auto fn = reinterpret_cast<OpenSyncWFn>(g_open_ev_w.load(std::memory_order_acquire));
+    wchar_t buf[128]{};
+    return fn ? fn(access, inherit, isolate_name_w(name, buf)) : nullptr;
+}
+
+HANDLE WINAPI open_mtx_a(DWORD access, BOOL inherit, LPCSTR name) {
+    auto fn = reinterpret_cast<OpenSyncAFn>(g_open_mtx_a.load(std::memory_order_acquire));
+    char buf[128]{};
+    return fn ? fn(access, inherit, isolate_name_a(name, buf)) : nullptr;
+}
+
+HANDLE WINAPI open_mtx_w(DWORD access, BOOL inherit, LPCWSTR name) {
+    auto fn = reinterpret_cast<OpenSyncWFn>(g_open_mtx_w.load(std::memory_order_acquire));
+    wchar_t buf[128]{};
+    return fn ? fn(access, inherit, isolate_name_w(name, buf)) : nullptr;
+}
+
+HANDLE WINAPI open_map_a(DWORD access, BOOL inherit, LPCSTR name) {
+    auto fn = reinterpret_cast<OpenSyncAFn>(g_open_map_a.load(std::memory_order_acquire));
+    char buf[128]{};
+    return fn ? fn(access, inherit, isolate_name_a(name, buf)) : nullptr;
+}
+
+HANDLE WINAPI open_map_w(DWORD access, BOOL inherit, LPCWSTR name) {
+    auto fn = reinterpret_cast<OpenSyncWFn>(g_open_map_w.load(std::memory_order_acquire));
+    wchar_t buf[128]{};
+    return fn ? fn(access, inherit, isolate_name_w(name, buf)) : nullptr;
 }
 
 uint64_t smooth_atomic_clock(std::atomic<uint64_t>& prev_real_a, std::atomic<uint64_t>& prev_virt_a, uint64_t cur_real,
@@ -873,6 +963,18 @@ bool hook(const char* name, void* real, void** out) {
         {"CreateEventW", g_create_ev_w, reinterpret_cast<void*>(&create_event_w)},
         {"CreateMutexA", g_create_mtx_a, reinterpret_cast<void*>(&create_mutex_a)},
         {"CreateMutexW", g_create_mtx_w, reinterpret_cast<void*>(&create_mutex_w)},
+        {"CreateEventExA", g_create_ev_exa, reinterpret_cast<void*>(&create_event_exa)},
+        {"CreateEventExW", g_create_ev_exw, reinterpret_cast<void*>(&create_event_exw)},
+        {"CreateMutexExA", g_create_mtx_exa, reinterpret_cast<void*>(&create_mutex_exa)},
+        {"CreateMutexExW", g_create_mtx_exw, reinterpret_cast<void*>(&create_mutex_exw)},
+        {"CreateFileMappingA", g_create_map_a, reinterpret_cast<void*>(&create_map_a)},
+        {"CreateFileMappingW", g_create_map_w, reinterpret_cast<void*>(&create_map_w)},
+        {"OpenEventA", g_open_ev_a, reinterpret_cast<void*>(&open_ev_a)},
+        {"OpenEventW", g_open_ev_w, reinterpret_cast<void*>(&open_ev_w)},
+        {"OpenMutexA", g_open_mtx_a, reinterpret_cast<void*>(&open_mtx_a)},
+        {"OpenMutexW", g_open_mtx_w, reinterpret_cast<void*>(&open_mtx_w)},
+        {"OpenFileMappingA", g_open_map_a, reinterpret_cast<void*>(&open_map_a)},
+        {"OpenFileMappingW", g_open_map_w, reinterpret_cast<void*>(&open_map_w)},
         {"RtlCaptureStackBackTrace", g_capbt, reinterpret_cast<void*>(&cap_bt)},
         {"GetTickCount64", g_tick, reinterpret_cast<void*>(&tick)},
         {"QueryPerformanceCounter", g_qpc, reinterpret_cast<void*>(&qpc)},
@@ -930,6 +1032,18 @@ uintptr_t wrapper_for(const char* symbol) {
         {"CreateEventW", reinterpret_cast<void*>(&create_event_w)},
         {"CreateMutexA", reinterpret_cast<void*>(&create_mutex_a)},
         {"CreateMutexW", reinterpret_cast<void*>(&create_mutex_w)},
+        {"CreateEventExA", reinterpret_cast<void*>(&create_event_exa)},
+        {"CreateEventExW", reinterpret_cast<void*>(&create_event_exw)},
+        {"CreateMutexExA", reinterpret_cast<void*>(&create_mutex_exa)},
+        {"CreateMutexExW", reinterpret_cast<void*>(&create_mutex_exw)},
+        {"CreateFileMappingA", reinterpret_cast<void*>(&create_map_a)},
+        {"CreateFileMappingW", reinterpret_cast<void*>(&create_map_w)},
+        {"OpenEventA", reinterpret_cast<void*>(&open_ev_a)},
+        {"OpenEventW", reinterpret_cast<void*>(&open_ev_w)},
+        {"OpenMutexA", reinterpret_cast<void*>(&open_mtx_a)},
+        {"OpenMutexW", reinterpret_cast<void*>(&open_mtx_w)},
+        {"OpenFileMappingA", reinterpret_cast<void*>(&open_map_a)},
+        {"OpenFileMappingW", reinterpret_cast<void*>(&open_map_w)},
         {"RtlCaptureStackBackTrace", reinterpret_cast<void*>(&cap_bt)},
         {"GetTickCount64", reinterpret_cast<void*>(&tick)},
         {"QueryPerformanceCounter", reinterpret_cast<void*>(&qpc)},
