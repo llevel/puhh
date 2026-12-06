@@ -194,20 +194,34 @@ bool is_iat_clean_symbol(const char* symbol) {
             std::strcmp(symbol, "GetThreadContext") == 0);
 }
 
+void* alloc_pad_code_unlocked(const void* code, size_t len) {
+    if (!code || len == 0) return nullptr;
+    size_t aligned = (len + 15u) & ~size_t(15u);
+    uint8_t* base = state::base();
+    if (!base || g_pad_off + aligned > profile::TEXT_PAD) return nullptr;
+    uint8_t* stub = base + profile::TEXT_RVA + profile::TEXT_VSIZE + g_pad_off;
+    if (!util::wr(stub, static_cast<const uint8_t*>(code), len, PAGE_EXECUTE_READ) || !util::cfg(stub)) {
+        return nullptr;
+    }
+    FlushInstructionCache(GetCurrentProcess(), stub, len);
+    g_pad_off += aligned;
+    return stub;
+}
+
+void* alloc_pad_code(const void* code, size_t len) {
+    std::lock_guard<std::mutex> lock(g_pad_mu);
+    return alloc_pad_code_unlocked(code, len);
+}
+
 void* trampoline(void* target) {
     if (!target) return nullptr;
     std::lock_guard<std::mutex> lock(g_pad_mu);
     for (const auto& entry : g_pad_cache) {
         if (entry.first == target) return entry.second;
     }
-    uint8_t* base = state::base();
-    if (!base || g_pad_off + 16 > profile::TEXT_PAD) return target;
-    uint8_t* stub = base + profile::TEXT_RVA + profile::TEXT_VSIZE + g_pad_off;
     auto jmp = util::jmp_abs(target);
-    if (!util::wr(stub, jmp.data(), jmp.size(), PAGE_EXECUTE_READ) || !util::cfg(stub)) {
-        return target;
-    }
-    g_pad_off += 16;
+    void* stub = alloc_pad_code_unlocked(jmp.data(), jmp.size());
+    if (!stub) return target;
     g_pad_cache.emplace_back(target, stub);
     return stub;
 }

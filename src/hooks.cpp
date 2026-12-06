@@ -1,5 +1,6 @@
 #include "hooks.hpp"
 #include "config.hpp"
+#include "image.hpp"
 #include "profile.hpp"
 #include "state.hpp"
 #include "util.hpp"
@@ -27,6 +28,7 @@ struct HookSlot {
 HookSlot g_slot;
 std::atomic<void*> g_id_orig{nullptr};
 std::atomic<void*> g_id_tramp{nullptr};
+std::atomic<bool> g_id_tramp_in_pad{false};
 
 void jmp_a(uint8_t (&out)[16], const void* target) {
     out[0] = 0xFF;
@@ -85,6 +87,12 @@ bool tramp_make(uint8_t* at, size_t prologue, std::atomic<void*>& out) {
     uint64_t resume = reinterpret_cast<uintptr_t>(at + prologue);
     std::memcpy(&code[prologue + 6], &resume, 8);
 
+    if (void* pad_mem = image::alloc_pad_code(code, prologue + 14)) {
+        g_id_tramp_in_pad.store(true, std::memory_order_release);
+        out.store(pad_mem, std::memory_order_release);
+        return true;
+    }
+
     void* mem = VirtualAlloc(nullptr, prologue + 14, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     if (!mem) return false;
     std::memcpy(mem, code, prologue + 14);
@@ -94,13 +102,15 @@ bool tramp_make(uint8_t* at, size_t prologue, std::atomic<void*>& out) {
         return false;
     }
     FlushInstructionCache(GetCurrentProcess(), mem, prologue + 14);
+    g_id_tramp_in_pad.store(false, std::memory_order_release);
     out.store(mem, std::memory_order_release);
     return true;
 }
 
 void tramp_free(std::atomic<void*>& out) {
     void* mem = out.exchange(nullptr, std::memory_order_acq_rel);
-    if (mem) VirtualFree(mem, 0, MEM_RELEASE);
+    bool in_pad = g_id_tramp_in_pad.exchange(false, std::memory_order_acq_rel);
+    if (mem && !in_pad) VirtualFree(mem, 0, MEM_RELEASE);
 }
 
 bool sv_eq(const Sv* s, const char* want, size_t want_len) {
@@ -183,7 +193,8 @@ bool hook_in(uint8_t* base) {
         g_id_orig.store(nullptr, std::memory_order_release);
         return false;
     }
-    state::set_id_tramp(reinterpret_cast<uintptr_t>(tramp_ptr), 0x1000);
+    state::set_id_tramp(reinterpret_cast<uintptr_t>(tramp_ptr),
+                        g_id_tramp_in_pad.load(std::memory_order_acquire) ? 0x30 : 0x1000);
     return true;
 }
 
