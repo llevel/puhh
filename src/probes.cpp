@@ -30,6 +30,8 @@ using ModHandleExAFn = BOOL(WINAPI*)(DWORD, LPCSTR, HMODULE*);
 using EnumModExFn = BOOL(WINAPI*)(HANDLE, HMODULE*, DWORD, LPDWORD, DWORD);
 using Mod32WFn = BOOL(WINAPI*)(HANDLE, LPMODULEENTRY32W);
 using Mod32AFn = BOOL(WINAPI*)(HANDLE, LPMODULEENTRY32);
+using Proc32WFn = BOOL(WINAPI*)(HANDLE, LPPROCESSENTRY32W);
+using Proc32AFn = BOOL(WINAPI*)(HANDLE, LPPROCESSENTRY32);
 using OpenProcFn = HANDLE(WINAPI*)(DWORD, BOOL, DWORD);
 using LookupFn = PVOID(WINAPI*)(DWORD64, PDWORD64, PVOID);
 using PcToFileHdrFn = PVOID(WINAPI*)(PVOID, PVOID*);
@@ -89,6 +91,10 @@ std::atomic<void*> g_mod32fw{nullptr};
 std::atomic<void*> g_mod32nw{nullptr};
 std::atomic<void*> g_mod32fa{nullptr};
 std::atomic<void*> g_mod32na{nullptr};
+std::atomic<void*> g_proc32fw{nullptr};
+std::atomic<void*> g_proc32nw{nullptr};
+std::atomic<void*> g_proc32fa{nullptr};
+std::atomic<void*> g_proc32na{nullptr};
 std::atomic<void*> g_open{nullptr};
 std::atomic<void*> g_lookup{nullptr};
 std::atomic<void*> g_pctofh{nullptr};
@@ -389,6 +395,62 @@ BOOL WINAPI mod32_next_a(HANDLE snap_h, LPMODULEENTRY32 me) {
     if (config::stealth()) {
         while (r && hidden_mod32_a(me)) {
             r = next_fn(snap_h, me);
+        }
+    }
+    return r;
+}
+
+bool hidden_proc32_w(const PROCESSENTRY32W* pe) {
+    if (!pe || pe->th32ProcessID == GetCurrentProcessId()) return false;
+    return _wcsicmp(pe->szExeFile, L"RobloxPlayerBeta.exe") == 0;
+}
+
+bool hidden_proc32_a(const PROCESSENTRY32* pe) {
+    if (!pe || pe->th32ProcessID == GetCurrentProcessId()) return false;
+    return _stricmp(pe->szExeFile, "RobloxPlayerBeta.exe") == 0;
+}
+
+BOOL WINAPI proc32_first_w(HANDLE snap_h, LPPROCESSENTRY32W pe) {
+    auto first_fn = reinterpret_cast<Proc32WFn>(g_proc32fw.load(std::memory_order_acquire));
+    auto next_fn = reinterpret_cast<Proc32WFn>(g_proc32nw.load(std::memory_order_acquire));
+    BOOL r = first_fn ? first_fn(snap_h, pe) : FALSE;
+    if (config::multi_instance()) {
+        while (r && hidden_proc32_w(pe)) {
+            r = next_fn ? next_fn(snap_h, pe) : Process32NextW(snap_h, pe);
+        }
+    }
+    return r;
+}
+
+BOOL WINAPI proc32_next_w(HANDLE snap_h, LPPROCESSENTRY32W pe) {
+    auto next_fn = reinterpret_cast<Proc32WFn>(g_proc32nw.load(std::memory_order_acquire));
+    BOOL r = next_fn ? next_fn(snap_h, pe) : FALSE;
+    if (config::multi_instance()) {
+        while (r && hidden_proc32_w(pe)) {
+            r = next_fn(snap_h, pe);
+        }
+    }
+    return r;
+}
+
+BOOL WINAPI proc32_first_a(HANDLE snap_h, LPPROCESSENTRY32 pe) {
+    auto first_fn = reinterpret_cast<Proc32AFn>(g_proc32fa.load(std::memory_order_acquire));
+    auto next_fn = reinterpret_cast<Proc32AFn>(g_proc32na.load(std::memory_order_acquire));
+    BOOL r = first_fn ? first_fn(snap_h, pe) : FALSE;
+    if (config::multi_instance()) {
+        while (r && hidden_proc32_a(pe)) {
+            r = next_fn ? next_fn(snap_h, pe) : Process32Next(snap_h, pe);
+        }
+    }
+    return r;
+}
+
+BOOL WINAPI proc32_next_a(HANDLE snap_h, LPPROCESSENTRY32 pe) {
+    auto next_fn = reinterpret_cast<Proc32AFn>(g_proc32na.load(std::memory_order_acquire));
+    BOOL r = next_fn ? next_fn(snap_h, pe) : FALSE;
+    if (config::multi_instance()) {
+        while (r && hidden_proc32_a(pe)) {
+            r = next_fn(snap_h, pe);
         }
     }
     return r;
@@ -952,6 +1014,10 @@ bool hook(const char* name, void* real, void** out) {
         {"Module32NextW", g_mod32nw, reinterpret_cast<void*>(&mod32_next_w)},
         {"Module32First", g_mod32fa, reinterpret_cast<void*>(&mod32_first_a)},
         {"Module32Next", g_mod32na, reinterpret_cast<void*>(&mod32_next_a)},
+        {"Process32FirstW", g_proc32fw, reinterpret_cast<void*>(&proc32_first_w)},
+        {"Process32NextW", g_proc32nw, reinterpret_cast<void*>(&proc32_next_w)},
+        {"Process32First", g_proc32fa, reinterpret_cast<void*>(&proc32_first_a)},
+        {"Process32Next", g_proc32na, reinterpret_cast<void*>(&proc32_next_a)},
         {"GetModuleHandleW", g_mhw, reinterpret_cast<void*>(&mhw)},
         {"GetModuleHandleA", g_mha, reinterpret_cast<void*>(&mha)},
         {"GetModuleHandleExW", g_mhx, reinterpret_cast<void*>(&mhx)},
@@ -1021,6 +1087,10 @@ uintptr_t wrapper_for(const char* symbol) {
         {"Module32NextW", reinterpret_cast<void*>(&mod32_next_w)},
         {"Module32First", reinterpret_cast<void*>(&mod32_first_a)},
         {"Module32Next", reinterpret_cast<void*>(&mod32_next_a)},
+        {"Process32FirstW", reinterpret_cast<void*>(&proc32_first_w)},
+        {"Process32NextW", reinterpret_cast<void*>(&proc32_next_w)},
+        {"Process32First", reinterpret_cast<void*>(&proc32_first_a)},
+        {"Process32Next", reinterpret_cast<void*>(&proc32_next_a)},
         {"GetModuleHandleW", reinterpret_cast<void*>(&mhw)},
         {"GetModuleHandleA", reinterpret_cast<void*>(&mha)},
         {"GetModuleHandleExW", reinterpret_cast<void*>(&mhx)},

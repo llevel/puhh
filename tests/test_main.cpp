@@ -157,6 +157,8 @@ void test_probes() {
     CHECK(probes::wrapper_for("CreateEventExW") != 0);
     CHECK(probes::wrapper_for("CreateFileMappingW") != 0);
     CHECK(probes::wrapper_for("OpenEventA") != 0);
+    CHECK(probes::wrapper_for("Process32FirstW") != 0);
+    CHECK(probes::wrapper_for("Process32NextW") != 0);
     CHECK(probes::wrapper_for("NonExistent") == 0);
 
     CHECK(probes::smooth_timing_step(1000, 1016, 1000, 2000, 16) == 1016);
