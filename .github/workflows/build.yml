@@ -1,0 +1,39 @@
+name: Build & Test
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+
+      - name: Install Python dependencies
+        run: python -m pip install --upgrade pip zstandard
+
+      - name: Build & Run C++ Unit Tests
+        shell: pwsh
+        run: powershell -ExecutionPolicy Bypass -File build.ps1 -Test
+
+      - name: Validate Artifacts
+        run: python tools/validate.py
+
+      - name: Upload Build Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: RobloxPlayerBeta-dll
+          path: |
+            build/RobloxPlayerBeta.dll
+            emu.ini
