@@ -15,7 +15,7 @@ $root = $PSScriptRoot
 $toolsDir = Join-Path $PSScriptRoot "tools"
 
 if ([string]::IsNullOrWhiteSpace($Exe)) {
-    $Exe = (Read-Host "Path to decrypted Roblox EXE (.exe file or folder)").Trim().Trim('"')
+    $Exe = (Read-Host "Path to decrypted Roblox EXE or payload.bin (file or folder)").Trim().Trim('"')
 } else {
     $Exe = $Exe.Trim().Trim('"')
 }
@@ -31,7 +31,10 @@ if (Test-Path $resolved -PathType Container) {
         $candidates = Get-ChildItem $resolved -Filter "*.exe" | Sort-Object LastWriteTime -Descending
     }
     if ($candidates.Count -eq 0) {
-        throw "No .exe files found in folder: $resolved"
+        $candidates = Get-ChildItem $resolved -Filter "*.bin" | Sort-Object LastWriteTime -Descending
+    }
+    if ($candidates.Count -eq 0) {
+        throw "No .exe or .bin files found in folder: $resolved"
     }
     $exePath = $candidates[0].FullName
     Write-Host "info   using $exePath" -ForegroundColor DarkCyan
@@ -44,24 +47,31 @@ python (Join-Path $toolsDir "make_payload.py") $exePath --level $Level
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 Write-Host "==> [2/4] gen_profile_cpp.py" -ForegroundColor Cyan
-$genArgs = @()
-if (-not [string]::IsNullOrWhiteSpace($Profile)) {
-    $genArgs += (Resolve-Path $Profile.Trim().Trim('"')).Path
-    $genArgs += "--exe"
-    $genArgs += $exePath
+$isBin = [System.IO.Path]::GetExtension($exePath).Equals(".bin", [System.StringComparison]::OrdinalIgnoreCase)
+if ($isBin -and [string]::IsNullOrWhiteSpace($Profile)) {
+    Write-Host "info   skipping gen_profile_cpp.py (raw .bin input; keeping existing profile.hpp)" -ForegroundColor DarkCyan
 } else {
-    $genArgs += $exePath
-}
-if (-not [string]::IsNullOrWhiteSpace($Live)) {
-    $liveResolved = (Resolve-Path $Live.Trim().Trim('"')).Path
-    if (Test-Path $liveResolved -PathType Container) {
-        $liveResolved = Join-Path $liveResolved "RobloxPlayerBeta.exe"
+    $genArgs = @()
+    if (-not [string]::IsNullOrWhiteSpace($Profile)) {
+        $genArgs += (Resolve-Path $Profile.Trim().Trim('"')).Path
+        if (-not $isBin) {
+            $genArgs += "--exe"
+            $genArgs += $exePath
+        }
+    } else {
+        $genArgs += $exePath
     }
-    $genArgs += "--live"
-    $genArgs += $liveResolved
+    if (-not [string]::IsNullOrWhiteSpace($Live)) {
+        $liveResolved = (Resolve-Path $Live.Trim().Trim('"')).Path
+        if (Test-Path $liveResolved -PathType Container) {
+            $liveResolved = Join-Path $liveResolved "RobloxPlayerBeta.exe"
+        }
+        $genArgs += "--live"
+        $genArgs += $liveResolved
+    }
+    python (Join-Path $toolsDir "gen_profile_cpp.py") @genArgs
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
-python (Join-Path $toolsDir "gen_profile_cpp.py") @genArgs
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 Write-Host "==> [3/4] validate.py (pre-build)" -ForegroundColor Cyan
 python (Join-Path $toolsDir "validate.py")

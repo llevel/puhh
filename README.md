@@ -11,7 +11,7 @@ pro emu yes or no
 powershell -ExecutionPolicy Bypass -File emulator-cpp\build.ps1          # build DLL
 powershell -ExecutionPolicy Bypass -File emulator-cpp\build.ps1 -Test    # build + unit tests
 powershell -ExecutionPolicy Bypass -File emulator-cpp\build.ps1 -Clean   # clean build/
-powershell -ExecutionPolicy Bypass -File emulator-cpp\retarget.ps1 <exe> # retarget + rebuild
+powershell -ExecutionPolicy Bypass -File emulator-cpp\retarget.ps1 <exe|bin> # retarget + rebuild
 ```
 
 Output: `build\RobloxPlayerBeta.dll` (embeds `assets\payload.zst` as `RCDATA 101`, exports `run`).
