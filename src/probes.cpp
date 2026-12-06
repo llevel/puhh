@@ -570,12 +570,14 @@ PVOID WINAPI pc_to_file_header(PVOID pc, PVOID* base_out) {
 
 bool is_singleton_name_a(const char* name) {
     if (!name || reinterpret_cast<uintptr_t>(name) <= 0xFFFF) return false;
-    return std::strstr(name, "ROBLOX_singleton") != nullptr;
+    return std::strstr(name, "ROBLOX_singleton") != nullptr ||
+           std::strstr(name, "robloxStartedEvent") != nullptr;
 }
 
 bool is_singleton_name_w(const wchar_t* name) {
     if (!name || reinterpret_cast<uintptr_t>(name) <= 0xFFFF) return false;
-    return std::wcsstr(name, L"ROBLOX_singleton") != nullptr;
+    return std::wcsstr(name, L"ROBLOX_singleton") != nullptr ||
+           std::wcsstr(name, L"robloxStartedEvent") != nullptr;
 }
 
 const char* isolate_name_a(const char* name, char (&buf)[128]) {
