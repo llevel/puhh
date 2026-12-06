@@ -23,6 +23,8 @@ void clear_hidden_regions();
 void add_hidden_name(const wchar_t* path_or_name);
 bool is_hidden_name_w(const wchar_t* path_or_name);
 bool is_hidden_name_a(const char* path_or_name);
+void add_hidden_tid(uint32_t tid);
+bool is_hidden_tid(uint32_t tid);
 
 void set_id_tramp(uintptr_t base, size_t size);
 void id_tramp(uintptr_t& base, size_t& size);

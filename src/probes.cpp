@@ -18,6 +18,7 @@ namespace probes {
 namespace {
 
 using VirtualQueryFn = SIZE_T(WINAPI*)(LPCVOID, PMEMORY_BASIC_INFORMATION, SIZE_T);
+using VirtualQueryExFn = SIZE_T(WINAPI*)(HANDLE, LPCVOID, PMEMORY_BASIC_INFORMATION, SIZE_T);
 using VirtualProtectFn = BOOL(WINAPI*)(LPVOID, SIZE_T, DWORD, PDWORD);
 using DebuggerFn = BOOL(WINAPI*)();
 using ProcAddrFn = FARPROC(WINAPI*)(HMODULE, LPCSTR);
@@ -67,6 +68,25 @@ using NtQoFn = NTSTATUS(WINAPI*)(HANDLE, ULONG, PVOID, ULONG, PULONG);
 using NtGctFn = NTSTATUS(WINAPI*)(HANDLE, PVOID);
 using NtSitFn = NTSTATUS(WINAPI*)(HANDLE, ULONG, PVOID, ULONG);
 using NtOpenSecFn = NTSTATUS(WINAPI*)(PHANDLE, ACCESS_MASK, PVOID);
+using NtGetNextThrFn = NTSTATUS(WINAPI*)(HANDLE, HANDLE, ACCESS_MASK, ULONG, ULONG, PHANDLE);
+using LdrGpaFn = NTSTATUS(WINAPI*)(HMODULE, PVOID, ULONG, PVOID*);
+using LdrGetDllFn = NTSTATUS(WINAPI*)(PWSTR, PULONG, PVOID, HMODULE*);
+using ModFileWFn = DWORD(WINAPI*)(HMODULE, LPWSTR, DWORD);
+using ModFileAFn = DWORD(WINAPI*)(HMODULE, LPSTR, DWORD);
+using MappedFileWFn = DWORD(WINAPI*)(HANDLE, LPVOID, LPWSTR, DWORD);
+using ModInfoFn = BOOL(WINAPI*)(HANDLE, HMODULE, PVOID, DWORD);
+using ModBaseAFn = DWORD(WINAPI*)(HANDLE, HMODULE, LPSTR, DWORD);
+using Thr32Fn = BOOL(WINAPI*)(HANDLE, LPTHREADENTRY32);
+using Tick32Fn = DWORD(WINAPI*)();
+using SymModBaseFn = DWORD64(WINAPI*)(HANDLE, DWORD64);
+using SymFromAddrFn = BOOL(WINAPI*)(HANDLE, DWORD64, PDWORD64, PVOID);
+using SymFuncTblFn = PVOID(WINAPI*)(HANDLE, DWORD64);
+
+struct NtAnsiString {
+    USHORT Length;
+    USHORT MaximumLength;
+    PSTR Buffer;
+};
 
 struct NtUnicodeString {
     USHORT Length;
@@ -84,6 +104,7 @@ struct NtObjectAttributes {
 };
 
 std::atomic<void*> g_vq{nullptr};
+std::atomic<void*> g_vqex{nullptr};
 std::atomic<void*> g_vp{nullptr};
 std::atomic<void*> g_dbg{nullptr};
 std::atomic<void*> g_gpa{nullptr};
@@ -143,6 +164,20 @@ std::atomic<void*> g_ntqo{nullptr};
 std::atomic<void*> g_ntgct{nullptr};
 std::atomic<void*> g_ntsit{nullptr};
 std::atomic<void*> g_ntopensec{nullptr};
+std::atomic<void*> g_ntgnt{nullptr};
+std::atomic<void*> g_ldrgpa{nullptr};
+std::atomic<void*> g_ldrgetdll{nullptr};
+std::atomic<void*> g_mfw{nullptr};
+std::atomic<void*> g_mfa{nullptr};
+std::atomic<void*> g_mapfw{nullptr};
+std::atomic<void*> g_modinfo{nullptr};
+std::atomic<void*> g_modbasea{nullptr};
+std::atomic<void*> g_thr32f{nullptr};
+std::atomic<void*> g_thr32n{nullptr};
+std::atomic<void*> g_tick32{nullptr};
+std::atomic<void*> g_sym_base{nullptr};
+std::atomic<void*> g_sym_addr{nullptr};
+std::atomic<void*> g_sym_tbl{nullptr};
 
 std::atomic<uint64_t> g_tick_prev_real{0};
 std::atomic<uint64_t> g_tick_prev_virt{0};
@@ -1068,6 +1103,197 @@ NTSTATUS WINAPI nt_open_sec(PHANDLE section_handle, ACCESS_MASK access, PVOID ob
     return fn ? fn(section_handle, access, obj_attr_raw) : win::STATUS_PROCEDURE_NOT_FOUND_VAL;
 }
 
+bool is_self_proc(HANDLE process) {
+    if (process == GetCurrentProcess() || reinterpret_cast<intptr_t>(process) == -1) return true;
+    return process && GetProcessId(process) == GetCurrentProcessId();
+}
+
+SIZE_T WINAPI vq_ex(HANDLE process, LPCVOID addr, PMEMORY_BASIC_INFORMATION mbi, SIZE_T len) {
+    auto fn = reinterpret_cast<VirtualQueryExFn>(g_vqex.load(std::memory_order_acquire));
+    SIZE_T r = fn ? fn(process, addr, mbi, len) : 0;
+    if (config::stealth() && r != 0 && mbi && is_self_proc(process) &&
+        (is_hidden_addr(reinterpret_cast<uintptr_t>(addr)) ||
+         is_hidden_addr(reinterpret_cast<uintptr_t>(mbi->BaseAddress)))) {
+        mbi->AllocationBase = nullptr;
+        mbi->AllocationProtect = 0;
+        mbi->State = MEM_FREE;
+        mbi->Protect = PAGE_NOACCESS;
+        mbi->Type = 0;
+        return r;
+    }
+    return r;
+}
+
+DWORD WINAPI mod_file_w(HMODULE mod, LPWSTR buf, DWORD size) {
+    if (config::stealth() && mod && state::is_hidden_base(reinterpret_cast<uintptr_t>(mod))) {
+        SetLastError(ERROR_MOD_NOT_FOUND);
+        return 0;
+    }
+    auto fn = reinterpret_cast<ModFileWFn>(g_mfw.load(std::memory_order_acquire));
+    return fn ? fn(mod, buf, size) : 0;
+}
+
+DWORD WINAPI mod_file_a(HMODULE mod, LPSTR buf, DWORD size) {
+    if (config::stealth() && mod && state::is_hidden_base(reinterpret_cast<uintptr_t>(mod))) {
+        SetLastError(ERROR_MOD_NOT_FOUND);
+        return 0;
+    }
+    auto fn = reinterpret_cast<ModFileAFn>(g_mfa.load(std::memory_order_acquire));
+    return fn ? fn(mod, buf, size) : 0;
+}
+
+DWORD WINAPI mapped_file_w(HANDLE process, LPVOID addr, LPWSTR buf, DWORD size) {
+    if (config::stealth() && is_self_proc(process) && is_hidden_addr(reinterpret_cast<uintptr_t>(addr))) {
+        SetLastError(ERROR_FILE_NOT_FOUND);
+        return 0;
+    }
+    auto fn = reinterpret_cast<MappedFileWFn>(g_mapfw.load(std::memory_order_acquire));
+    return fn ? fn(process, addr, buf, size) : 0;
+}
+
+BOOL WINAPI mod_info(HANDLE process, HMODULE mod, PVOID info, DWORD cb) {
+    if (config::stealth() && is_self_proc(process) && state::is_hidden_base(reinterpret_cast<uintptr_t>(mod))) {
+        SetLastError(ERROR_MOD_NOT_FOUND);
+        return FALSE;
+    }
+    auto fn = reinterpret_cast<ModInfoFn>(g_modinfo.load(std::memory_order_acquire));
+    return fn ? fn(process, mod, info, cb) : FALSE;
+}
+
+DWORD WINAPI mod_base_a(HANDLE process, HMODULE mod, LPSTR buf, DWORD size) {
+    if (config::stealth() && is_self_proc(process) && state::is_hidden_base(reinterpret_cast<uintptr_t>(mod))) {
+        SetLastError(ERROR_MOD_NOT_FOUND);
+        return 0;
+    }
+    auto fn = reinterpret_cast<ModBaseAFn>(g_modbasea.load(std::memory_order_acquire));
+    return fn ? fn(process, mod, buf, size) : 0;
+}
+
+BOOL WINAPI thr32_first(HANDLE snap_h, LPTHREADENTRY32 te) {
+    auto first_fn = reinterpret_cast<Thr32Fn>(g_thr32f.load(std::memory_order_acquire));
+    auto next_fn = reinterpret_cast<Thr32Fn>(g_thr32n.load(std::memory_order_acquire));
+    BOOL r = first_fn ? first_fn(snap_h, te) : FALSE;
+    if (config::stealth()) {
+        DWORD me = GetCurrentProcessId();
+        while (r && te && te->th32OwnerProcessID == me && state::is_hidden_tid(te->th32ThreadID)) {
+            r = next_fn ? next_fn(snap_h, te) : Thread32Next(snap_h, te);
+        }
+    }
+    return r;
+}
+
+BOOL WINAPI thr32_next(HANDLE snap_h, LPTHREADENTRY32 te) {
+    auto next_fn = reinterpret_cast<Thr32Fn>(g_thr32n.load(std::memory_order_acquire));
+    BOOL r = next_fn ? next_fn(snap_h, te) : FALSE;
+    if (config::stealth()) {
+        DWORD me = GetCurrentProcessId();
+        while (r && te && te->th32OwnerProcessID == me && state::is_hidden_tid(te->th32ThreadID)) {
+            r = next_fn(snap_h, te);
+        }
+    }
+    return r;
+}
+
+NTSTATUS WINAPI nt_gnt(HANDLE process, HANDLE thread, ACCESS_MASK access, ULONG attr, ULONG flags, PHANDLE out) {
+    auto fn = reinterpret_cast<NtGetNextThrFn>(g_ntgnt.load(std::memory_order_acquire));
+    if (!fn) return win::STATUS_PROCEDURE_NOT_FOUND_VAL;
+    HANDLE cur = thread;
+    bool close_cur = false;
+    NTSTATUS st = 0;
+    for (int tries = 0; tries < 32; ++tries) {
+        HANDLE nxt = nullptr;
+        st = fn(process, cur, access, attr, flags, &nxt);
+        if (close_cur && cur) CloseHandle(cur);
+        if (st < 0 || !nxt) {
+            if (out) *out = nxt;
+            return st;
+        }
+        if (!config::stealth() || !is_self_proc(process) || !state::is_hidden_tid(GetThreadId(nxt))) {
+            if (out) *out = nxt;
+            else CloseHandle(nxt);
+            return st;
+        }
+        cur = nxt;
+        close_cur = true;
+    }
+    if (close_cur && cur) CloseHandle(cur);
+    if (out) *out = nullptr;
+    return static_cast<NTSTATUS>(0x8000001AL); // STATUS_NO_MORE_ENTRIES
+}
+
+NTSTATUS WINAPI ldr_get_dll(PWSTR path, PULONG flags, PVOID name_raw, HMODULE* out) {
+    if (config::stealth() && name_raw) {
+        const auto* u = static_cast<const NtUnicodeString*>(name_raw);
+        if (u->Buffer && u->Length >= 2) {
+            wchar_t wbuf[260]{};
+            size_t n = std::min<size_t>(u->Length / sizeof(wchar_t), 259);
+            std::memcpy(wbuf, u->Buffer, n * sizeof(wchar_t));
+            wbuf[n] = L'\0';
+            if (self_name_w(wbuf)) {
+                if (out) *out = nullptr;
+                return static_cast<NTSTATUS>(0xC0000135L); // STATUS_DLL_NOT_FOUND
+            }
+        }
+    }
+    auto fn = reinterpret_cast<LdrGetDllFn>(g_ldrgetdll.load(std::memory_order_acquire));
+    return fn ? fn(path, flags, name_raw, out) : win::STATUS_PROCEDURE_NOT_FOUND_VAL;
+}
+
+NTSTATUS WINAPI ldr_gpa(HMODULE mod, PVOID name_raw, ULONG ord, PVOID* out) {
+    if (config::stealth() && mod && state::is_hidden_base(reinterpret_cast<uintptr_t>(mod))) {
+        if (out) *out = nullptr;
+        return win::STATUS_PROCEDURE_NOT_FOUND_VAL;
+    }
+    auto fn = reinterpret_cast<LdrGpaFn>(g_ldrgpa.load(std::memory_order_acquire));
+    NTSTATUS st = fn ? fn(mod, name_raw, ord, out) : win::STATUS_PROCEDURE_NOT_FOUND_VAL;
+    if (config::stealth() && st >= 0 && out && *out && name_raw) {
+        const auto* a = static_cast<const NtAnsiString*>(name_raw);
+        if (a->Buffer && a->Length > 0 && a->Length < 96) {
+            char sym[96]{};
+            std::memcpy(sym, a->Buffer, a->Length);
+            sym[a->Length] = '\0';
+            void* wrapped = *out;
+            if (hook(sym, *out, &wrapped)) {
+                *out = wrapped;
+            }
+        }
+    }
+    return st;
+}
+
+DWORD64 WINAPI sym_mod_base(HANDLE process, DWORD64 addr) {
+    if (config::stealth() && is_self_proc(process) && is_hidden_addr(static_cast<uintptr_t>(addr))) {
+        return 0;
+    }
+    auto fn = reinterpret_cast<SymModBaseFn>(g_sym_base.load(std::memory_order_acquire));
+    return fn ? fn(process, addr) : 0;
+}
+
+BOOL WINAPI sym_from_addr(HANDLE process, DWORD64 addr, PDWORD64 disp, PVOID symbol) {
+    if (config::stealth() && is_self_proc(process) && is_hidden_addr(static_cast<uintptr_t>(addr))) {
+        SetLastError(ERROR_MOD_NOT_FOUND);
+        return FALSE;
+    }
+    auto fn = reinterpret_cast<SymFromAddrFn>(g_sym_addr.load(std::memory_order_acquire));
+    return fn ? fn(process, addr, disp, symbol) : FALSE;
+}
+
+PVOID WINAPI sym_func_tbl(HANDLE process, DWORD64 addr) {
+    if (config::stealth() && is_self_proc(process) && is_hidden_addr(static_cast<uintptr_t>(addr))) {
+        return nullptr;
+    }
+    auto fn = reinterpret_cast<SymFuncTblFn>(g_sym_tbl.load(std::memory_order_acquire));
+    return fn ? fn(process, addr) : nullptr;
+}
+
+DWORD WINAPI tick32() {
+    auto fn = reinterpret_cast<Tick32Fn>(g_tick32.load(std::memory_order_acquire));
+    DWORD r = fn ? fn() : 0;
+    detlog::det(detlog::DetSource::Hyperion, detlog::DetKind::TimingProbe, detlog::DetVerdict::Observed,
+                EMU_RETURN_ADDRESS(), r, 0, 0, 0);
+    return r;
+}
+
 } // namespace
 
 void filter_modules(void* info, uint32_t len, uintptr_t hidden) {
@@ -1144,6 +1370,7 @@ bool hook(const char* name, void* real, void** out) {
     };
     Entry table[] = {
         {"VirtualQuery", g_vq, reinterpret_cast<void*>(&vq)},
+        {"VirtualQueryEx", g_vqex, reinterpret_cast<void*>(&vq_ex)},
         {"VirtualProtect", g_vp, reinterpret_cast<void*>(&vp)},
         {"IsDebuggerPresent", g_dbg, reinterpret_cast<void*>(&dbg)},
         {"GetProcAddress", g_gpa, reinterpret_cast<void*>(&gpa)},
@@ -1206,6 +1433,31 @@ bool hook(const char* name, void* real, void** out) {
         {"NtGetContextThread", g_ntgct, reinterpret_cast<void*>(&nt_gct)},
         {"NtSetInformationThread", g_ntsit, reinterpret_cast<void*>(&nt_sit)},
         {"NtOpenSection", g_ntopensec, reinterpret_cast<void*>(&nt_open_sec)},
+        {"ZwQuerySystemInformation", g_ntqsi, reinterpret_cast<void*>(&nt_qsi)},
+        {"ZwQueryVirtualMemory", g_ntqvm, reinterpret_cast<void*>(&nt_qvm)},
+        {"ZwQueryInformationProcess", g_ntqip, reinterpret_cast<void*>(&nt_qip)},
+        {"ZwQueryInformationThread", g_ntqit, reinterpret_cast<void*>(&nt_qit)},
+        {"ZwGetContextThread", g_ntgct, reinterpret_cast<void*>(&nt_gct)},
+        {"ZwSetInformationThread", g_ntsit, reinterpret_cast<void*>(&nt_sit)},
+        {"ZwOpenSection", g_ntopensec, reinterpret_cast<void*>(&nt_open_sec)},
+        {"NtGetNextThread", g_ntgnt, reinterpret_cast<void*>(&nt_gnt)},
+        {"ZwGetNextThread", g_ntgnt, reinterpret_cast<void*>(&nt_gnt)},
+        {"LdrGetDllHandle", g_ldrgetdll, reinterpret_cast<void*>(&ldr_get_dll)},
+        {"LdrGetProcedureAddress", g_ldrgpa, reinterpret_cast<void*>(&ldr_gpa)},
+        {"GetModuleFileNameW", g_mfw, reinterpret_cast<void*>(&mod_file_w)},
+        {"GetModuleFileNameA", g_mfa, reinterpret_cast<void*>(&mod_file_a)},
+        {"K32GetMappedFileNameW", g_mapfw, reinterpret_cast<void*>(&mapped_file_w)},
+        {"GetMappedFileNameW", g_mapfw, reinterpret_cast<void*>(&mapped_file_w)},
+        {"K32GetModuleInformation", g_modinfo, reinterpret_cast<void*>(&mod_info)},
+        {"GetModuleInformation", g_modinfo, reinterpret_cast<void*>(&mod_info)},
+        {"K32GetModuleBaseNameA", g_modbasea, reinterpret_cast<void*>(&mod_base_a)},
+        {"GetModuleBaseNameA", g_modbasea, reinterpret_cast<void*>(&mod_base_a)},
+        {"Thread32First", g_thr32f, reinterpret_cast<void*>(&thr32_first)},
+        {"Thread32Next", g_thr32n, reinterpret_cast<void*>(&thr32_next)},
+        {"GetTickCount", g_tick32, reinterpret_cast<void*>(&tick32)},
+        {"SymGetModuleBase64", g_sym_base, reinterpret_cast<void*>(&sym_mod_base)},
+        {"SymFromAddr", g_sym_addr, reinterpret_cast<void*>(&sym_from_addr)},
+        {"SymFunctionTableAccess64", g_sym_tbl, reinterpret_cast<void*>(&sym_func_tbl)},
     };
     for (auto& e : table) {
         if (std::strcmp(name, e.sym) == 0) {
@@ -1225,6 +1477,7 @@ uintptr_t wrapper_for(const char* symbol) {
     };
     static const Entry table[] = {
         {"VirtualQuery", reinterpret_cast<void*>(&vq)},
+        {"VirtualQueryEx", reinterpret_cast<void*>(&vq_ex)},
         {"VirtualProtect", reinterpret_cast<void*>(&vp)},
         {"IsDebuggerPresent", reinterpret_cast<void*>(&dbg)},
         {"GetProcAddress", reinterpret_cast<void*>(&gpa)},
@@ -1287,6 +1540,31 @@ uintptr_t wrapper_for(const char* symbol) {
         {"NtGetContextThread", reinterpret_cast<void*>(&nt_gct)},
         {"NtSetInformationThread", reinterpret_cast<void*>(&nt_sit)},
         {"NtOpenSection", reinterpret_cast<void*>(&nt_open_sec)},
+        {"ZwQuerySystemInformation", reinterpret_cast<void*>(&nt_qsi)},
+        {"ZwQueryVirtualMemory", reinterpret_cast<void*>(&nt_qvm)},
+        {"ZwQueryInformationProcess", reinterpret_cast<void*>(&nt_qip)},
+        {"ZwQueryInformationThread", reinterpret_cast<void*>(&nt_qit)},
+        {"ZwGetContextThread", reinterpret_cast<void*>(&nt_gct)},
+        {"ZwSetInformationThread", reinterpret_cast<void*>(&nt_sit)},
+        {"ZwOpenSection", reinterpret_cast<void*>(&nt_open_sec)},
+        {"NtGetNextThread", reinterpret_cast<void*>(&nt_gnt)},
+        {"ZwGetNextThread", reinterpret_cast<void*>(&nt_gnt)},
+        {"LdrGetDllHandle", reinterpret_cast<void*>(&ldr_get_dll)},
+        {"LdrGetProcedureAddress", reinterpret_cast<void*>(&ldr_gpa)},
+        {"GetModuleFileNameW", reinterpret_cast<void*>(&mod_file_w)},
+        {"GetModuleFileNameA", reinterpret_cast<void*>(&mod_file_a)},
+        {"K32GetMappedFileNameW", reinterpret_cast<void*>(&mapped_file_w)},
+        {"GetMappedFileNameW", reinterpret_cast<void*>(&mapped_file_w)},
+        {"K32GetModuleInformation", reinterpret_cast<void*>(&mod_info)},
+        {"GetModuleInformation", reinterpret_cast<void*>(&mod_info)},
+        {"K32GetModuleBaseNameA", reinterpret_cast<void*>(&mod_base_a)},
+        {"GetModuleBaseNameA", reinterpret_cast<void*>(&mod_base_a)},
+        {"Thread32First", reinterpret_cast<void*>(&thr32_first)},
+        {"Thread32Next", reinterpret_cast<void*>(&thr32_next)},
+        {"GetTickCount", reinterpret_cast<void*>(&tick32)},
+        {"SymGetModuleBase64", reinterpret_cast<void*>(&sym_mod_base)},
+        {"SymFromAddr", reinterpret_cast<void*>(&sym_from_addr)},
+        {"SymFunctionTableAccess64", reinterpret_cast<void*>(&sym_func_tbl)},
     };
     for (const auto& e : table) {
         if (std::strcmp(symbol, e.sym) == 0) {

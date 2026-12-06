@@ -157,6 +157,7 @@ void tick() {
 }
 
 DWORD WINAPI fixer_thread(LPVOID) {
+    state::add_hidden_tid(GetCurrentThreadId());
     for (;;) {
         tick();
         Sleep(250);

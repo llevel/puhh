@@ -142,6 +142,7 @@ void collect_module_paths(std::vector<std::wstring>& out, bool& has_dir_mods) {
 }
 
 DWORD WINAPI lod(LPVOID) {
+    state::add_hidden_tid(GetCurrentThreadId());
     std::vector<std::wstring> paths;
     bool has_dir_mods = false;
     collect_module_paths(paths, has_dir_mods);

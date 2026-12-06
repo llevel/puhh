@@ -175,6 +175,16 @@ void test_probes() {
     CHECK(probes::wrapper_for("GetSystemTimePreciseAsFileTime") != 0);
     CHECK(probes::wrapper_for("GetSystemTimeAsFileTime") != 0);
     CHECK(probes::wrapper_for("GetThreadContext") != 0);
+    CHECK(probes::wrapper_for("VirtualQueryEx") != 0);
+    CHECK(probes::wrapper_for("LdrGetDllHandle") != 0);
+    CHECK(probes::wrapper_for("LdrGetProcedureAddress") != 0);
+    CHECK(probes::wrapper_for("GetModuleFileNameW") != 0);
+    CHECK(probes::wrapper_for("GetMappedFileNameW") != 0);
+    CHECK(probes::wrapper_for("GetModuleInformation") != 0);
+    CHECK(probes::wrapper_for("Thread32First") != 0);
+    CHECK(probes::wrapper_for("NtGetNextThread") != 0);
+    CHECK(probes::wrapper_for("SymGetModuleBase64") != 0);
+    CHECK(probes::wrapper_for("ZwQueryInformationProcess") != 0);
     CHECK(probes::wrapper_for("NonExistent") == 0);
 
     CHECK(probes::smooth_timing_step(1000, 1016, 1000, 2000, 16) == 1016);

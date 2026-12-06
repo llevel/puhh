@@ -807,6 +807,7 @@ void render_console(HANDLE con_out, const char* notice) {
 }
 
 DWORD WINAPI console_thread(LPVOID) {
+    state::add_hidden_tid(GetCurrentThreadId());
     if (!GetConsoleWindow()) {
         AllocConsole();
     }

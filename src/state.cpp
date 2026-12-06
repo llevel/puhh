@@ -40,6 +40,9 @@ struct HiddenName {
 };
 HiddenName g_hidden_names[MAX_HIDDEN_NAMES]{};
 
+constexpr size_t MAX_HIDDEN_TIDS = 16;
+std::atomic<uint32_t> g_hidden_tids[MAX_HIDDEN_TIDS]{};
+
 const wchar_t* base_part_w(const wchar_t* s, size_t& out_len) {
     if (!s) {
         out_len = 0;
@@ -287,6 +290,29 @@ bool is_hidden_name_a(const char* path_or_name) {
     for (const auto& slot : g_hidden_names) {
         size_t cur = slot.len.load(std::memory_order_acquire);
         if (cur != 0 && eq_ci_aw(q, qlen, slot.name, cur)) return true;
+    }
+    return false;
+}
+
+void add_hidden_tid(uint32_t tid) {
+    if (tid == 0) return;
+    for (auto& slot : g_hidden_tids) {
+        uint32_t cur = slot.load(std::memory_order_acquire);
+        if (cur == tid) return;
+        if (cur == 0) {
+            uint32_t expected = 0;
+            if (slot.compare_exchange_strong(expected, tid, std::memory_order_acq_rel, std::memory_order_acquire) ||
+                expected == tid) {
+                return;
+            }
+        }
+    }
+}
+
+bool is_hidden_tid(uint32_t tid) {
+    if (tid == 0) return false;
+    for (const auto& slot : g_hidden_tids) {
+        if (slot.load(std::memory_order_acquire) == tid) return true;
     }
     return false;
 }
