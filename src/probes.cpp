@@ -576,16 +576,36 @@ PVOID WINAPI pc_to_file_header(PVOID pc, PVOID* base_out) {
     return fn ? fn(pc, base_out) : nullptr;
 }
 
+bool ends_with_ci_a(const char* s, const char* suffix) {
+    if (!s || !suffix) return false;
+    size_t len = std::strlen(s);
+    size_t slen = std::strlen(suffix);
+    if (len < slen) return false;
+    return _stricmp(s + (len - slen), suffix) == 0;
+}
+
 bool is_singleton_name_a(const char* name) {
     if (!name || reinterpret_cast<uintptr_t>(name) <= 0xFFFF) return false;
     return std::strstr(name, "ROBLOX_singleton") != nullptr ||
-           std::strstr(name, "robloxStartedEvent") != nullptr;
+           std::strstr(name, "robloxStartedEvent") != nullptr ||
+           std::strstr(name, "RBXMAINWND-") != nullptr ||
+           ends_with_ci_a(name, ".mtx") || ends_with_ci_a(name, ".shm");
+}
+
+bool ends_with_ci_w_str(const wchar_t* s, size_t len, const wchar_t* suffix) {
+    if (!s || !suffix) return false;
+    size_t slen = std::wcslen(suffix);
+    if (len < slen) return false;
+    return _wcsicmp(s + (len - slen), suffix) == 0;
 }
 
 bool is_singleton_name_w(const wchar_t* name) {
     if (!name || reinterpret_cast<uintptr_t>(name) <= 0xFFFF) return false;
+    size_t wlen = std::wcslen(name);
     return std::wcsstr(name, L"ROBLOX_singleton") != nullptr ||
-           std::wcsstr(name, L"robloxStartedEvent") != nullptr;
+           std::wcsstr(name, L"robloxStartedEvent") != nullptr ||
+           std::wcsstr(name, L"RBXMAINWND-") != nullptr ||
+           ends_with_ci_w_str(name, wlen, L".mtx") || ends_with_ci_w_str(name, wlen, L".shm");
 }
 
 const char* isolate_name_a(const char* name, char (&buf)[128]) {
