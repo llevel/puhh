@@ -1,0 +1,22 @@
+pro emu yes or no
+
+## Requirements
+
+- Windows x64 + Visual Studio (C++ desktop tools: `cl`, `ml64`, `rc`, `link`, `nmake`)
+- Python 3 + `zstandard` (`pip install zstandard`) for `retarget.ps1` and `tools/`
+
+## Build & Retarget
+
+```powershell
+powershell -ExecutionPolicy Bypass -File emulator-cpp\build.ps1          # build DLL
+powershell -ExecutionPolicy Bypass -File emulator-cpp\build.ps1 -Test    # build + unit tests
+powershell -ExecutionPolicy Bypass -File emulator-cpp\build.ps1 -Clean   # clean build/
+powershell -ExecutionPolicy Bypass -File emulator-cpp\retarget.ps1 <exe> # retarget + rebuild
+```
+
+Output: `build\RobloxPlayerBeta.dll` (embeds `assets\payload.zst` as `RCDATA 101`, exports `run`).
+
+## Config & Diagnostics
+
+- **`emu.ini`** (next to DLL): runtime toggles (`debug_console`, `debug_log`, `status_file`, `stealth`, `rotate_hwid`, `hwid_seed`, `module_dll`, `load_module`, `tls_enable`, `violation_enable`). Precedence: defaults `<` Registry `<` `emu.ini` `<` `EMU_*` env vars.
+- **`emu_status.txt`**: written next to DLL on init/crash/failure when `status_file = true`.

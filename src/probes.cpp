@@ -1,0 +1,876 @@
+#include "probes.hpp"
+#include "config.hpp"
+#include "detlog.hpp"
+#include "hwid.hpp"
+#include "profile.hpp"
+#include "state.hpp"
+#include "util.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <cctype>
+#include <cstring>
+
+namespace probes {
+
+namespace {
+
+using VirtualQueryFn = SIZE_T(WINAPI*)(LPCVOID, PMEMORY_BASIC_INFORMATION, SIZE_T);
+using VirtualProtectFn = BOOL(WINAPI*)(LPVOID, SIZE_T, DWORD, PDWORD);
+using DebuggerFn = BOOL(WINAPI*)();
+using ProcAddrFn = FARPROC(WINAPI*)(HMODULE, LPCSTR);
+using ToolhelpFn = HANDLE(WINAPI*)(DWORD, DWORD);
+using EnumModFn = BOOL(WINAPI*)(HANDLE, HMODULE*, DWORD, LPDWORD);
+using ModHandleWFn = HMODULE(WINAPI*)(LPCWSTR);
+using ModHandleAFn = HMODULE(WINAPI*)(LPCSTR);
+using ModHandleExWFn = BOOL(WINAPI*)(DWORD, LPCWSTR, HMODULE*);
+using ModHandleExAFn = BOOL(WINAPI*)(DWORD, LPCSTR, HMODULE*);
+using EnumModExFn = BOOL(WINAPI*)(HANDLE, HMODULE*, DWORD, LPDWORD, DWORD);
+using Mod32WFn = BOOL(WINAPI*)(HANDLE, LPMODULEENTRY32W);
+using Mod32AFn = BOOL(WINAPI*)(HANDLE, LPMODULEENTRY32);
+using OpenProcFn = HANDLE(WINAPI*)(DWORD, BOOL, DWORD);
+using LookupFn = PVOID(WINAPI*)(DWORD64, PDWORD64, PVOID);
+using CapBtFn = USHORT(WINAPI*)(ULONG, ULONG, PVOID*, PULONG);
+using Tick64Fn = ULONGLONG(WINAPI*)();
+using QpcFn = BOOL(WINAPI*)(LARGE_INTEGER*);
+using WsaSendToFn = int(WINAPI*)(SOCKET, LPWSABUF, DWORD, LPDWORD, DWORD, const sockaddr*, int, LPWSAOVERLAPPED,
+                                 LPWSAOVERLAPPED_COMPLETION_ROUTINE);
+using SendToFn = int(WINAPI*)(SOCKET, const char*, int, int, const sockaddr*, int);
+using NtQsiFn = NTSTATUS(WINAPI*)(ULONG, PVOID, ULONG, PULONG);
+using NtQvmFn = NTSTATUS(WINAPI*)(HANDLE, PVOID, ULONG, PVOID, SIZE_T, PSIZE_T);
+using CrdpFn = BOOL(WINAPI*)(HANDLE, PBOOL);
+using NtQipFn = NTSTATUS(WINAPI*)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+using NtQitFn = NTSTATUS(WINAPI*)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+using NtQoFn = NTSTATUS(WINAPI*)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+using NtGctFn = NTSTATUS(WINAPI*)(HANDLE, PVOID);
+using NtSitFn = NTSTATUS(WINAPI*)(HANDLE, ULONG, PVOID, ULONG);
+using NtOpenSecFn = NTSTATUS(WINAPI*)(PHANDLE, ACCESS_MASK, PVOID);
+
+struct NtUnicodeString {
+    USHORT Length;
+    USHORT MaximumLength;
+    PWSTR Buffer;
+};
+
+struct NtObjectAttributes {
+    ULONG Length;
+    HANDLE RootDirectory;
+    NtUnicodeString* ObjectName;
+    ULONG Attributes;
+    PVOID SecurityDescriptor;
+    PVOID SecurityQualityOfService;
+};
+
+std::atomic<void*> g_vq{nullptr};
+std::atomic<void*> g_vp{nullptr};
+std::atomic<void*> g_dbg{nullptr};
+std::atomic<void*> g_gpa{nullptr};
+std::atomic<void*> g_snap{nullptr};
+std::atomic<void*> g_enum{nullptr};
+std::atomic<void*> g_mhw{nullptr};
+std::atomic<void*> g_mha{nullptr};
+std::atomic<void*> g_mhx{nullptr};
+std::atomic<void*> g_mhxa{nullptr};
+std::atomic<void*> g_enum_ex{nullptr};
+std::atomic<void*> g_mod32fw{nullptr};
+std::atomic<void*> g_mod32nw{nullptr};
+std::atomic<void*> g_mod32fa{nullptr};
+std::atomic<void*> g_mod32na{nullptr};
+std::atomic<void*> g_open{nullptr};
+std::atomic<void*> g_lookup{nullptr};
+std::atomic<void*> g_capbt{nullptr};
+std::atomic<void*> g_tick{nullptr};
+std::atomic<void*> g_qpc{nullptr};
+std::atomic<void*> g_wsasendto{nullptr};
+std::atomic<void*> g_sendto{nullptr};
+std::atomic<void*> g_ntqsi{nullptr};
+std::atomic<void*> g_ntqvm{nullptr};
+std::atomic<void*> g_crdp{nullptr};
+std::atomic<void*> g_ntqip{nullptr};
+std::atomic<void*> g_ntqit{nullptr};
+std::atomic<void*> g_ntqo{nullptr};
+std::atomic<void*> g_ntgct{nullptr};
+std::atomic<void*> g_ntsit{nullptr};
+std::atomic<void*> g_ntopensec{nullptr};
+
+std::atomic<uint64_t> g_tick_prev_real{0};
+std::atomic<uint64_t> g_tick_prev_virt{0};
+std::atomic<uint64_t> g_qpc_prev_real{0};
+std::atomic<uint64_t> g_qpc_prev_virt{0};
+std::atomic<int64_t> g_qpc_freq{0};
+
+constexpr ULONG PROCESS_DEBUG_PORT = 7;
+constexpr ULONG PROCESS_DEBUG_OBJECT_HANDLE = 30;
+constexpr ULONG PROCESS_DEBUG_FLAGS = 31;
+constexpr ULONG THREAD_QUERY_SET_WIN32_START_ADDR = 9;
+constexpr ULONG THREAD_HIDE_FROM_DEBUGGER = 17;
+
+void store_once(std::atomic<void*>& slot, void* real) {
+    if (!real) return;
+    void* expected = nullptr;
+    slot.compare_exchange_strong(expected, real, std::memory_order_acq_rel, std::memory_order_acquire);
+}
+
+uint64_t pack_name(const char* name) {
+    if (!name) return 0;
+    uintptr_t raw = reinterpret_cast<uintptr_t>(name);
+    if (raw <= 0xFFFF) return static_cast<uint64_t>(raw);
+    uint64_t val = 0;
+    for (size_t i = 0; i < 8 && name[i] != '\0'; ++i) {
+        val |= static_cast<uint64_t>(static_cast<uint8_t>(name[i])) << (i * 8);
+    }
+    return val;
+}
+
+uint8_t ascii_lower(uint8_t c) {
+    return (c >= 'A' && c <= 'Z') ? static_cast<uint8_t>(c + 32) : c;
+}
+
+const wchar_t* base_name_w(const wchar_t* path, size_t& out_len) {
+    if (!path) {
+        out_len = 0;
+        return nullptr;
+    }
+    size_t n = 0;
+    size_t start = 0;
+    while (path[n] != L'\0') {
+        if (n >= 260) {
+            out_len = 0;
+            return nullptr;
+        }
+        if (path[n] == L'\\' || path[n] == L'/') start = n + 1;
+        ++n;
+    }
+    out_len = n - start;
+    return path + start;
+}
+
+bool match_base_w(const wchar_t* query, size_t qlen, const wchar_t* target, size_t tlen) {
+    if (!query || !target || qlen == 0 || qlen != tlen) return false;
+    for (size_t i = 0; i < qlen; ++i) {
+        wchar_t a = query[i];
+        wchar_t b = target[i];
+        if (a >= L'A' && a <= L'Z') a = static_cast<wchar_t>(a + 32);
+        if (b >= L'A' && b <= L'Z') b = static_cast<wchar_t>(b + 32);
+        if (a != b) return false;
+    }
+    return true;
+}
+
+bool match_base_aw(const char* query, size_t qlen, const wchar_t* target, size_t tlen) {
+    if (!query || !target || qlen == 0 || qlen != tlen) return false;
+    for (size_t i = 0; i < qlen; ++i) {
+        wchar_t b = target[i];
+        if (b > 0x7F) return false;
+        if (b >= L'A' && b <= L'Z') b = static_cast<wchar_t>(b + 32);
+        if (ascii_lower(static_cast<uint8_t>(query[i])) != static_cast<uint8_t>(b)) return false;
+    }
+    return true;
+}
+
+bool self_name_a(const char* name) {
+    if (reinterpret_cast<uintptr_t>(name) <= 0xFFFF) return false;
+    size_t n = 0;
+    size_t start = 0;
+    while (name[n] != '\0') {
+        if (name[n] == '\\' || name[n] == '/') start = n + 1;
+        if (++n > 260) return false;
+    }
+    const char* q = name + start;
+    size_t qlen = n - start;
+
+    size_t mlen = 0;
+    const wchar_t* mod_base = base_name_w(config::module_dll(), mlen);
+    if (match_base_aw(q, qlen, mod_base, mlen)) return true;
+
+    size_t slen = 0;
+    const wchar_t* self_base = base_name_w(config::self_dll_name(), slen);
+    if (match_base_aw(q, qlen, self_base, slen)) return true;
+    return false;
+}
+
+bool self_name_w(const wchar_t* name) {
+    if (reinterpret_cast<uintptr_t>(name) <= 0xFFFF) return false;
+    size_t qlen = 0;
+    const wchar_t* q = base_name_w(name, qlen);
+    if (!q || qlen == 0) return false;
+
+    size_t mlen = 0;
+    const wchar_t* mod_base = base_name_w(config::module_dll(), mlen);
+    if (match_base_w(q, qlen, mod_base, mlen)) return true;
+
+    size_t slen = 0;
+    const wchar_t* self_base = base_name_w(config::self_dll_name(), slen);
+    if (match_base_w(q, qlen, self_base, slen)) return true;
+    return false;
+}
+
+bool is_hidden_addr(uintptr_t addr) {
+    return state::is_hidden_addr(addr);
+}
+
+SIZE_T WINAPI vq(LPCVOID addr, PMEMORY_BASIC_INFORMATION mbi, SIZE_T len) {
+    auto fn = reinterpret_cast<VirtualQueryFn>(g_vq.load(std::memory_order_acquire));
+    SIZE_T r = fn ? fn(addr, mbi, len) : 0;
+    if (config::stealth() && r != 0 && mbi &&
+        (is_hidden_addr(reinterpret_cast<uintptr_t>(addr)) ||
+         is_hidden_addr(reinterpret_cast<uintptr_t>(mbi->BaseAddress)))) {
+        mbi->AllocationBase = nullptr;
+        mbi->AllocationProtect = 0;
+        mbi->State = MEM_FREE;
+        mbi->Protect = PAGE_NOACCESS;
+        mbi->Type = 0;
+        return r;
+    }
+    detlog::det(detlog::DetSource::Hyperion, detlog::DetKind::MemQuery, detlog::DetVerdict::Observed,
+                EMU_RETURN_ADDRESS(), reinterpret_cast<uintptr_t>(addr), r, mbi ? mbi->Protect : 0,
+                mbi ? mbi->RegionSize : 0);
+    return r;
+}
+
+BOOL WINAPI vp(LPVOID addr, SIZE_T len, DWORD new_prot, PDWORD old_prot) {
+    auto fn = reinterpret_cast<VirtualProtectFn>(g_vp.load(std::memory_order_acquire));
+    BOOL r = fn ? fn(addr, len, new_prot, old_prot) : FALSE;
+    detlog::det(detlog::DetSource::Hyperion, detlog::DetKind::ProtChange, detlog::DetVerdict::Observed,
+                EMU_RETURN_ADDRESS(), reinterpret_cast<uintptr_t>(addr), len, new_prot, old_prot ? *old_prot : 0);
+    return r;
+}
+
+BOOL WINAPI dbg() {
+    if (config::stealth()) return FALSE;
+    auto fn = reinterpret_cast<DebuggerFn>(g_dbg.load(std::memory_order_acquire));
+    BOOL r = fn ? fn() : FALSE;
+    detlog::det(detlog::DetSource::Hyperion, detlog::DetKind::DebugCheck, detlog::DetVerdict::Suspicious,
+                EMU_RETURN_ADDRESS(), static_cast<uint64_t>(r), 0, 0, 0);
+    return r;
+}
+
+FARPROC WINAPI gpa(HMODULE module, LPCSTR name) {
+    auto fn = reinterpret_cast<ProcAddrFn>(g_gpa.load(std::memory_order_acquire));
+    FARPROC r = fn ? fn(module, name) : nullptr;
+    if (name) {
+        detlog::det(detlog::DetSource::Hyperion, detlog::DetKind::Resolve, detlog::DetVerdict::Observed,
+                    EMU_RETURN_ADDRESS(), pack_name(name), reinterpret_cast<uintptr_t>(r),
+                    reinterpret_cast<uintptr_t>(module), 0);
+    }
+    if (config::stealth() && r && reinterpret_cast<uintptr_t>(name) > 0xFFFF) {
+        void* wrapped = reinterpret_cast<void*>(r);
+        if (hook(name, reinterpret_cast<void*>(r), &wrapped)) {
+            return reinterpret_cast<FARPROC>(wrapped);
+        }
+    }
+    return r;
+}
+
+HANDLE WINAPI snap(DWORD flags, DWORD pid) {
+    auto fn = reinterpret_cast<ToolhelpFn>(g_snap.load(std::memory_order_acquire));
+    HANDLE r = fn ? fn(flags, pid) : INVALID_HANDLE_VALUE;
+    auto kind = (flags & TH32CS_SNAPTHREAD) ? detlog::DetKind::ThreadEnum : detlog::DetKind::ModuleEnum;
+    detlog::det(detlog::DetSource::Hyperion, kind, detlog::DetVerdict::Observed, EMU_RETURN_ADDRESS(), flags, pid,
+                reinterpret_cast<uintptr_t>(r), 0);
+    return r;
+}
+
+void filter_hmodule_list(HMODULE* modules, DWORD size, LPDWORD needed) {
+    if (!needed || *needed < sizeof(HMODULE) || !modules || size < sizeof(HMODULE)) return;
+    size_t cap = std::min(size, *needed) / sizeof(HMODULE);
+    size_t out = 0;
+    for (size_t i = 0; i < cap; ++i) {
+        if (state::is_hidden_base(reinterpret_cast<uintptr_t>(modules[i]))) continue;
+        modules[out++] = modules[i];
+    }
+    if (out < cap) {
+        *needed -= static_cast<DWORD>((cap - out) * sizeof(HMODULE));
+    }
+}
+
+BOOL WINAPI enum_mods(HANDLE process, HMODULE* modules, DWORD size, LPDWORD needed) {
+    auto fn = reinterpret_cast<EnumModFn>(g_enum.load(std::memory_order_acquire));
+    BOOL r = fn ? fn(process, modules, size, needed) : FALSE;
+    if (config::stealth() && r) {
+        filter_hmodule_list(modules, size, needed);
+    }
+    detlog::det(detlog::DetSource::Hyperion, detlog::DetKind::ModuleEnum, detlog::DetVerdict::Observed,
+                EMU_RETURN_ADDRESS(), reinterpret_cast<uintptr_t>(process), needed ? *needed : 0, size,
+                static_cast<uint64_t>(r));
+    return r;
+}
+
+BOOL WINAPI enum_mods_ex(HANDLE process, HMODULE* modules, DWORD size, LPDWORD needed, DWORD filter_flag) {
+    auto fn = reinterpret_cast<EnumModExFn>(g_enum_ex.load(std::memory_order_acquire));
+    BOOL r = fn ? fn(process, modules, size, needed, filter_flag) : FALSE;
+    if (config::stealth() && r) {
+        filter_hmodule_list(modules, size, needed);
+    }
+    detlog::det(detlog::DetSource::Hyperion, detlog::DetKind::ModuleEnum, detlog::DetVerdict::Observed,
+                EMU_RETURN_ADDRESS(), reinterpret_cast<uintptr_t>(process), needed ? *needed : 0, filter_flag,
+                static_cast<uint64_t>(r));
+    return r;
+}
+
+bool hidden_mod32_w(const MODULEENTRY32W* me) {
+    if (!me) return false;
+    return state::is_hidden_base(reinterpret_cast<uintptr_t>(me->modBaseAddr)) || self_name_w(me->szModule);
+}
+
+bool hidden_mod32_a(const MODULEENTRY32* me) {
+    if (!me) return false;
+    return state::is_hidden_base(reinterpret_cast<uintptr_t>(me->modBaseAddr)) || self_name_a(me->szModule);
+}
+
+BOOL WINAPI mod32_first_w(HANDLE snap_h, LPMODULEENTRY32W me) {
+    auto first_fn = reinterpret_cast<Mod32WFn>(g_mod32fw.load(std::memory_order_acquire));
+    auto next_fn = reinterpret_cast<Mod32WFn>(g_mod32nw.load(std::memory_order_acquire));
+    BOOL r = first_fn ? first_fn(snap_h, me) : FALSE;
+    if (config::stealth()) {
+        while (r && hidden_mod32_w(me)) {
+            r = next_fn ? next_fn(snap_h, me) : Module32NextW(snap_h, me);
+        }
+    }
+    return r;
+}
+
+BOOL WINAPI mod32_next_w(HANDLE snap_h, LPMODULEENTRY32W me) {
+    auto next_fn = reinterpret_cast<Mod32WFn>(g_mod32nw.load(std::memory_order_acquire));
+    BOOL r = next_fn ? next_fn(snap_h, me) : FALSE;
+    if (config::stealth()) {
+        while (r && hidden_mod32_w(me)) {
+            r = next_fn(snap_h, me);
+        }
+    }
+    return r;
+}
+
+BOOL WINAPI mod32_first_a(HANDLE snap_h, LPMODULEENTRY32 me) {
+    auto first_fn = reinterpret_cast<Mod32AFn>(g_mod32fa.load(std::memory_order_acquire));
+    auto next_fn = reinterpret_cast<Mod32AFn>(g_mod32na.load(std::memory_order_acquire));
+    BOOL r = first_fn ? first_fn(snap_h, me) : FALSE;
+    if (config::stealth()) {
+        while (r && hidden_mod32_a(me)) {
+            r = next_fn ? next_fn(snap_h, me) : Module32Next(snap_h, me);
+        }
+    }
+    return r;
+}
+
+BOOL WINAPI mod32_next_a(HANDLE snap_h, LPMODULEENTRY32 me) {
+    auto next_fn = reinterpret_cast<Mod32AFn>(g_mod32na.load(std::memory_order_acquire));
+    BOOL r = next_fn ? next_fn(snap_h, me) : FALSE;
+    if (config::stealth()) {
+        while (r && hidden_mod32_a(me)) {
+            r = next_fn(snap_h, me);
+        }
+    }
+    return r;
+}
+
+HMODULE WINAPI mhw(LPCWSTR name) {
+    bool seen = self_name_w(name);
+    if (config::stealth() && seen) {
+        SetLastError(ERROR_MOD_NOT_FOUND);
+        return nullptr;
+    }
+    auto fn = reinterpret_cast<ModHandleWFn>(g_mhw.load(std::memory_order_acquire));
+    HMODULE r = fn ? fn(name) : nullptr;
+    detlog::det(detlog::DetSource::Hyperion, seen ? detlog::DetKind::SelfSeen : detlog::DetKind::ModuleEnum,
+                seen ? detlog::DetVerdict::Confirmed : detlog::DetVerdict::Observed, EMU_RETURN_ADDRESS(),
+                reinterpret_cast<uintptr_t>(name), reinterpret_cast<uintptr_t>(r), 0, 0);
+    return r;
+}
+
+HMODULE WINAPI mha(LPCSTR name) {
+    bool seen = self_name_a(name);
+    if (config::stealth() && seen) {
+        SetLastError(ERROR_MOD_NOT_FOUND);
+        return nullptr;
+    }
+    auto fn = reinterpret_cast<ModHandleAFn>(g_mha.load(std::memory_order_acquire));
+    HMODULE r = fn ? fn(name) : nullptr;
+    detlog::det(detlog::DetSource::Hyperion, seen ? detlog::DetKind::SelfSeen : detlog::DetKind::ModuleEnum,
+                seen ? detlog::DetVerdict::Confirmed : detlog::DetVerdict::Observed, EMU_RETURN_ADDRESS(),
+                pack_name(name), reinterpret_cast<uintptr_t>(r), 0, 0);
+    return r;
+}
+
+BOOL WINAPI mhx(DWORD flags, LPCWSTR name, HMODULE* out) {
+    bool from_addr = (flags & GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS) != 0;
+    bool seen = from_addr ? is_hidden_addr(reinterpret_cast<uintptr_t>(name)) : self_name_w(name);
+    if (config::stealth() && seen) {
+        if (out) *out = nullptr;
+        SetLastError(ERROR_MOD_NOT_FOUND);
+        return FALSE;
+    }
+    auto fn = reinterpret_cast<ModHandleExWFn>(g_mhx.load(std::memory_order_acquire));
+    BOOL r = fn ? fn(flags, name, out) : FALSE;
+    detlog::det(detlog::DetSource::Hyperion, seen ? detlog::DetKind::SelfSeen : detlog::DetKind::ModuleEnum,
+                seen ? detlog::DetVerdict::Confirmed : detlog::DetVerdict::Observed, EMU_RETURN_ADDRESS(), flags,
+                reinterpret_cast<uintptr_t>(name), static_cast<uint64_t>(r), 0);
+    return r;
+}
+
+BOOL WINAPI mhxa(DWORD flags, LPCSTR name, HMODULE* out) {
+    bool from_addr = (flags & GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS) != 0;
+    bool seen = from_addr ? is_hidden_addr(reinterpret_cast<uintptr_t>(name)) : self_name_a(name);
+    if (config::stealth() && seen) {
+        if (out) *out = nullptr;
+        SetLastError(ERROR_MOD_NOT_FOUND);
+        return FALSE;
+    }
+    auto fn = reinterpret_cast<ModHandleExAFn>(g_mhxa.load(std::memory_order_acquire));
+    BOOL r = fn ? fn(flags, name, out) : FALSE;
+    detlog::det(detlog::DetSource::Hyperion, seen ? detlog::DetKind::SelfSeen : detlog::DetKind::ModuleEnum,
+                seen ? detlog::DetVerdict::Confirmed : detlog::DetVerdict::Observed, EMU_RETURN_ADDRESS(), flags,
+                pack_name(name), static_cast<uint64_t>(r), 0);
+    return r;
+}
+
+HANDLE WINAPI open_proc(DWORD access, BOOL inherit, DWORD pid) {
+    auto fn = reinterpret_cast<OpenProcFn>(g_open.load(std::memory_order_acquire));
+    HANDLE r = fn ? fn(access, inherit, pid) : nullptr;
+    bool me = (pid == GetCurrentProcessId());
+    detlog::det(detlog::DetSource::Hyperion, detlog::DetKind::ProcOpen,
+                me ? detlog::DetVerdict::Suspicious : detlog::DetVerdict::Observed, EMU_RETURN_ADDRESS(), pid, access,
+                reinterpret_cast<uintptr_t>(r), 0);
+    return r;
+}
+
+PVOID WINAPI lookup(DWORD64 pc, PDWORD64 image_base, PVOID history) {
+    if (config::stealth() && is_hidden_addr(static_cast<uintptr_t>(pc))) {
+        return nullptr;
+    }
+    auto fn = reinterpret_cast<LookupFn>(g_lookup.load(std::memory_order_acquire));
+    PVOID r = fn ? fn(pc, image_base, history) : nullptr;
+    detlog::det(detlog::DetSource::Hyperion, detlog::DetKind::PdataCheck, detlog::DetVerdict::Observed,
+                EMU_RETURN_ADDRESS(), pc, image_base ? *image_base : 0, reinterpret_cast<uintptr_t>(r), 0);
+    return r;
+}
+
+USHORT WINAPI cap_bt(ULONG skip, ULONG capture, PVOID* backtrace, PULONG hash) {
+    auto fn = reinterpret_cast<CapBtFn>(g_capbt.load(std::memory_order_acquire));
+    USHORT n = fn ? fn(skip, capture, backtrace, hash) : 0;
+    if (config::stealth() && backtrace && n > 0) {
+        USHORT out = 0;
+        for (USHORT i = 0; i < n; ++i) {
+            if (!is_hidden_addr(reinterpret_cast<uintptr_t>(backtrace[i]))) {
+                backtrace[out++] = backtrace[i];
+            }
+        }
+        for (USHORT i = out; i < n; ++i) {
+            backtrace[i] = nullptr;
+        }
+        if (out != n) {
+            detlog::det(detlog::DetSource::Hyperion, detlog::DetKind::StackWalk, detlog::DetVerdict::Suspicious,
+                        EMU_RETURN_ADDRESS(), n, out, 0, 0);
+        }
+        n = out;
+    }
+    return n;
+}
+
+uint64_t smooth_atomic_clock(std::atomic<uint64_t>& prev_real_a, std::atomic<uint64_t>& prev_virt_a, uint64_t cur_real,
+                             uint64_t max_jump, uint64_t clamp_step) {
+    uint64_t pr = prev_real_a.load(std::memory_order_acquire);
+    uint64_t pv = prev_virt_a.load(std::memory_order_acquire);
+    if (pr == 0) {
+        prev_real_a.store(cur_real, std::memory_order_release);
+        prev_virt_a.store(cur_real, std::memory_order_release);
+        return cur_real;
+    }
+    uint64_t next_v = smooth_timing_step(pr, cur_real, pv, max_jump, clamp_step);
+    prev_real_a.store(cur_real, std::memory_order_release);
+    prev_virt_a.store(next_v, std::memory_order_release);
+    return next_v;
+}
+
+ULONGLONG WINAPI tick() {
+    auto fn = reinterpret_cast<Tick64Fn>(g_tick.load(std::memory_order_acquire));
+    ULONGLONG r = fn ? fn() : 0;
+    if (config::stealth() && r > 0) {
+        r = smooth_atomic_clock(g_tick_prev_real, g_tick_prev_virt, r, 2000ULL, 16ULL);
+    }
+    detlog::det(detlog::DetSource::Hyperion, detlog::DetKind::TimingProbe, detlog::DetVerdict::Observed,
+                EMU_RETURN_ADDRESS(), r, 0, 0, 0);
+    return r;
+}
+
+BOOL WINAPI qpc(LARGE_INTEGER* out) {
+    auto fn = reinterpret_cast<QpcFn>(g_qpc.load(std::memory_order_acquire));
+    BOOL r = fn ? fn(out) : FALSE;
+    if (config::stealth() && r && out && out->QuadPart > 0) {
+        int64_t freq = g_qpc_freq.load(std::memory_order_acquire);
+        if (freq == 0) {
+            LARGE_INTEGER f{};
+            QueryPerformanceFrequency(&f);
+            freq = (f.QuadPart > 0) ? f.QuadPart : 10000000LL;
+            g_qpc_freq.store(freq, std::memory_order_release);
+        }
+        uint64_t max_jump = static_cast<uint64_t>(freq) * 2ULL;
+        uint64_t clamp_step = static_cast<uint64_t>(freq) / 60ULL;
+        if (clamp_step == 0) clamp_step = 1;
+        out->QuadPart = static_cast<LONGLONG>(smooth_atomic_clock(
+            g_qpc_prev_real, g_qpc_prev_virt, static_cast<uint64_t>(out->QuadPart), max_jump, clamp_step));
+    }
+    detlog::det(detlog::DetSource::Hyperion, detlog::DetKind::TimingProbe, detlog::DetVerdict::Observed,
+                EMU_RETURN_ADDRESS(), static_cast<uint64_t>(r), out ? static_cast<uint64_t>(out->QuadPart) : 0, 0, 0);
+    return r;
+}
+
+int WINAPI wsa_send_to(SOCKET s, LPWSABUF bufs, DWORD cnt, LPDWORD sent, DWORD flags, const sockaddr* to, int to_len,
+                       LPWSAOVERLAPPED ov, LPWSAOVERLAPPED_COMPLETION_ROUTINE comp) {
+    auto fn = reinterpret_cast<WsaSendToFn>(g_wsasendto.load(std::memory_order_acquire));
+    return fn ? fn(s, bufs, cnt, sent, flags, to, to_len, ov, comp) : -1;
+}
+
+int WINAPI send_to(SOCKET s, const char* buf, int len, int flags, const sockaddr* to, int to_len) {
+    auto fn = reinterpret_cast<SendToFn>(g_sendto.load(std::memory_order_acquire));
+    return fn ? fn(s, buf, len, flags, to, to_len) : -1;
+}
+
+struct RtlProcessModuleInformation {
+    void* section;
+    void* mapped_base;
+    void* image_base;
+    uint32_t image_size;
+    uint32_t flags;
+    uint16_t load_order_index;
+    uint16_t init_order_index;
+    uint16_t load_count;
+    uint16_t offset_to_file_name;
+    uint8_t full_path_name[256];
+};
+static_assert(sizeof(RtlProcessModuleInformation) == 0x128);
+
+struct RtlProcessModules {
+    uint32_t number_of_modules;
+    uint32_t pad;
+};
+static_assert(sizeof(RtlProcessModules) == 8);
+
+NTSTATUS WINAPI nt_qsi(ULONG cls, PVOID info, ULONG len, PULONG ret_len) {
+    auto fn = reinterpret_cast<NtQsiFn>(g_ntqsi.load(std::memory_order_acquire));
+    NTSTATUS st = fn ? fn(cls, info, len, ret_len) : win::STATUS_INVALID_ADDRESS_VAL;
+    if (config::stealth() && st >= 0 && cls == 11) {
+        filter_modules(info, len, 0);
+    }
+    return st;
+}
+
+NTSTATUS WINAPI nt_qvm(HANDLE process, PVOID base_addr, ULONG cls, PVOID buf, SIZE_T len, PSIZE_T ret_len) {
+    if (config::stealth()) {
+        HANDLE cur = GetCurrentProcess();
+        bool self_proc = (process == cur || reinterpret_cast<intptr_t>(process) == -1);
+        if (self_proc && cls == 2 && is_hidden_addr(reinterpret_cast<uintptr_t>(base_addr))) {
+            return win::STATUS_INVALID_ADDRESS_VAL;
+        }
+    }
+    auto fn = reinterpret_cast<NtQvmFn>(g_ntqvm.load(std::memory_order_acquire));
+    NTSTATUS st = fn ? fn(process, base_addr, cls, buf, len, ret_len) : win::STATUS_INVALID_ADDRESS_VAL;
+    if (config::stealth() && st >= 0 && cls == 0 && buf && len >= sizeof(MEMORY_BASIC_INFORMATION)) {
+        auto* mbi = static_cast<PMEMORY_BASIC_INFORMATION>(buf);
+        if (is_hidden_addr(reinterpret_cast<uintptr_t>(base_addr)) ||
+            is_hidden_addr(reinterpret_cast<uintptr_t>(mbi->BaseAddress))) {
+            mbi->AllocationBase = nullptr;
+            mbi->AllocationProtect = 0;
+            mbi->State = MEM_FREE;
+            mbi->Protect = PAGE_NOACCESS;
+            mbi->Type = 0;
+        }
+    }
+    return st;
+}
+
+BOOL WINAPI crdp(HANDLE process, PBOOL present) {
+    if (config::stealth()) {
+        (void)process;
+        if (present) *present = FALSE;
+        return TRUE;
+    }
+    auto fn = reinterpret_cast<CrdpFn>(g_crdp.load(std::memory_order_acquire));
+    return fn ? fn(process, present) : FALSE;
+}
+
+NTSTATUS WINAPI nt_qip(HANDLE process, ULONG cls, PVOID info, ULONG len, PULONG ret_len) {
+    if (config::stealth()) {
+        size_t sz = 0;
+        if (cls == PROCESS_DEBUG_PORT || cls == PROCESS_DEBUG_OBJECT_HANDLE)
+            sz = 8;
+        else if (cls == PROCESS_DEBUG_FLAGS)
+            sz = 4;
+        if (sz != 0) {
+            (void)process;
+            if (!info || len < sz) return win::STATUS_INVALID_PARAMETER_VAL;
+            uint64_t val = (cls == PROCESS_DEBUG_FLAGS) ? 1 : 0;
+            if (sz == 8)
+                std::memcpy(info, &val, 8);
+            else {
+                uint32_t v32 = static_cast<uint32_t>(val);
+                std::memcpy(info, &v32, 4);
+            }
+            if (ret_len) *ret_len = static_cast<ULONG>(sz);
+            detlog::det(detlog::DetSource::Hyperion, detlog::DetKind::DebugCheck, detlog::DetVerdict::Suspicious,
+                        EMU_RETURN_ADDRESS(), cls, val, sz, 0);
+            return 0;
+        }
+    }
+    auto fn = reinterpret_cast<NtQipFn>(g_ntqip.load(std::memory_order_acquire));
+    NTSTATUS r = fn ? fn(process, cls, info, len, ret_len) : win::STATUS_PROCEDURE_NOT_FOUND_VAL;
+    detlog::det(detlog::DetSource::Hyperion, detlog::DetKind::DebugCheck, detlog::DetVerdict::Observed,
+                EMU_RETURN_ADDRESS(), cls, reinterpret_cast<uintptr_t>(info), static_cast<uint32_t>(r), 0);
+    return r;
+}
+
+NTSTATUS WINAPI nt_qo(HANDLE handle, ULONG cls, PVOID info, ULONG len, PULONG ret_len) {
+    auto fn = reinterpret_cast<NtQoFn>(g_ntqo.load(std::memory_order_acquire));
+    NTSTATUS r = fn ? fn(handle, cls, info, len, ret_len) : win::STATUS_PROCEDURE_NOT_FOUND_VAL;
+    detlog::det(detlog::DetSource::Hyperion, detlog::DetKind::DebugCheck, detlog::DetVerdict::Observed,
+                EMU_RETURN_ADDRESS(), cls, reinterpret_cast<uintptr_t>(info), static_cast<uint32_t>(r), 0);
+    return r;
+}
+
+NTSTATUS WINAPI nt_gct(HANDLE thread, PVOID context) {
+    auto fn = reinterpret_cast<NtGctFn>(g_ntgct.load(std::memory_order_acquire));
+    NTSTATUS r = fn ? fn(thread, context) : win::STATUS_PROCEDURE_NOT_FOUND_VAL;
+    if (config::stealth() && r >= 0 && context) {
+        auto* ctx = static_cast<PCONTEXT>(context);
+        if ((ctx->ContextFlags & 0x10u) != 0) {
+            ctx->Dr0 = 0;
+            ctx->Dr1 = 0;
+            ctx->Dr2 = 0;
+            ctx->Dr3 = 0;
+            ctx->Dr6 = 0;
+            ctx->Dr7 = 0;
+        }
+    }
+    detlog::det(detlog::DetSource::Hyperion, detlog::DetKind::DebugCheck, detlog::DetVerdict::Observed,
+                EMU_RETURN_ADDRESS(), reinterpret_cast<uintptr_t>(context), static_cast<uint32_t>(r), 0, 0);
+    return r;
+}
+
+NTSTATUS WINAPI nt_sit(HANDLE thread, ULONG cls, PVOID info, ULONG len) {
+    auto fn = reinterpret_cast<NtSitFn>(g_ntsit.load(std::memory_order_acquire));
+    NTSTATUS r = fn ? fn(thread, cls, info, len) : win::STATUS_PROCEDURE_NOT_FOUND_VAL;
+    detlog::det(detlog::DetSource::Hyperion, detlog::DetKind::DebugCheck, detlog::DetVerdict::Observed,
+                EMU_RETURN_ADDRESS(), cls, (cls == THREAD_HIDE_FROM_DEBUGGER) ? 1 : 0, static_cast<uint32_t>(r), 0);
+    return r;
+}
+
+NTSTATUS WINAPI nt_qit(HANDLE thread, ULONG cls, PVOID info, ULONG len, PULONG ret_len) {
+    auto fn = reinterpret_cast<NtQitFn>(g_ntqit.load(std::memory_order_acquire));
+    NTSTATUS r = fn ? fn(thread, cls, info, len, ret_len) : win::STATUS_PROCEDURE_NOT_FOUND_VAL;
+    if (config::stealth() && r >= 0 && cls == THREAD_QUERY_SET_WIN32_START_ADDR && info && len >= sizeof(uintptr_t)) {
+        uintptr_t start = 0;
+        std::memcpy(&start, info, sizeof(uintptr_t));
+        if (is_hidden_addr(start)) {
+            HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+            uintptr_t benign = ntdll ? reinterpret_cast<uintptr_t>(GetProcAddress(ntdll, "RtlUserThreadStart")) : 0;
+            std::memcpy(info, &benign, sizeof(uintptr_t));
+            detlog::det(detlog::DetSource::Hyperion, detlog::DetKind::ThreadEnum, detlog::DetVerdict::Suspicious,
+                        EMU_RETURN_ADDRESS(), start, benign, 0, 0);
+        }
+    }
+    return r;
+}
+
+bool ends_with_ci_w(const wchar_t* s, size_t len, const wchar_t* suffix) {
+    size_t slen = wcslen(suffix);
+    if (!s || len < slen) return false;
+    const wchar_t* tail = s + (len - slen);
+    for (size_t i = 0; i < slen; ++i) {
+        wchar_t a = tail[i];
+        wchar_t b = suffix[i];
+        if (a >= L'A' && a <= L'Z') a = static_cast<wchar_t>(a + 32);
+        if (b >= L'A' && b <= L'Z') b = static_cast<wchar_t>(b + 32);
+        if (a != b) return false;
+    }
+    return true;
+}
+
+NTSTATUS WINAPI nt_open_sec(PHANDLE section_handle, ACCESS_MASK access, PVOID obj_attr_raw) {
+    if (config::stealth() && obj_attr_raw) {
+        const auto* oa = static_cast<const NtObjectAttributes*>(obj_attr_raw);
+        if (oa->ObjectName && oa->ObjectName->Buffer && oa->ObjectName->Length >= 2) {
+            size_t wlen = oa->ObjectName->Length / sizeof(wchar_t);
+            const wchar_t* buf = oa->ObjectName->Buffer;
+            if (ends_with_ci_w(buf, wlen, L"\\ntdll.dll") || ends_with_ci_w(buf, wlen, L"\\kernel32.dll")) {
+                if (section_handle) *section_handle = nullptr;
+                detlog::det(detlog::DetSource::Hyperion, detlog::DetKind::Resolve, detlog::DetVerdict::Suspicious,
+                            EMU_RETURN_ADDRESS(), access, wlen, 0, 0);
+                return win::STATUS_OBJECT_NAME_NOT_FOUND_VAL;
+            }
+        }
+    }
+    auto fn = reinterpret_cast<NtOpenSecFn>(g_ntopensec.load(std::memory_order_acquire));
+    return fn ? fn(section_handle, access, obj_attr_raw) : win::STATUS_PROCEDURE_NOT_FOUND_VAL;
+}
+
+} // namespace
+
+void filter_modules(void* info, uint32_t len, uintptr_t hidden) {
+    constexpr size_t ENTRY = sizeof(RtlProcessModuleInformation);
+    if (!info || len < 8 + ENTRY) return;
+    auto* header = static_cast<RtlProcessModules*>(info);
+    auto* modules = reinterpret_cast<RtlProcessModuleInformation*>(static_cast<uint8_t*>(info) + 8);
+    size_t max_fit = (len - 8) / ENTRY;
+    size_t count = std::min<size_t>(header->number_of_modules, max_fit);
+    size_t out = 0;
+    for (size_t i = 0; i < count; ++i) {
+        uintptr_t base = reinterpret_cast<uintptr_t>(modules[i].image_base);
+        if ((hidden != 0 && base == hidden) || state::is_hidden_base(base)) continue;
+        if (out != i) modules[out] = modules[i];
+        ++out;
+    }
+    header->number_of_modules = static_cast<uint32_t>(out);
+}
+
+bool is_self_module_name_a(const char* name) {
+    return self_name_a(name);
+}
+
+bool is_self_module_name_w(const wchar_t* name) {
+    return self_name_w(name);
+}
+
+uint64_t smooth_timing_step(uint64_t prev_real, uint64_t cur_real, uint64_t prev_virt, uint64_t max_jump,
+                            uint64_t clamp_step) {
+    if (cur_real <= prev_real) return prev_virt;
+    uint64_t delta = cur_real - prev_real;
+    if (max_jump > 0 && delta > max_jump) {
+        delta = clamp_step;
+    }
+    return prev_virt + delta;
+}
+
+bool nt_install_check(void* gpa_ptr) {
+    if (!config::stealth()) return true;
+    if (!gpa_ptr) return false;
+    HMODULE mod = GetModuleHandleW(L"ntdll.dll");
+    if (!mod) return false;
+    auto proc_addr = reinterpret_cast<ProcAddrFn>(gpa_ptr);
+    FARPROC detour = proc_addr(mod, "NtQueryInformationProcess");
+    if (reinterpret_cast<uintptr_t>(detour) != reinterpret_cast<uintptr_t>(&nt_qip)) return false;
+    auto query = reinterpret_cast<NtQipFn>(detour);
+    ULONG flags = 0;
+    NTSTATUS st = query(reinterpret_cast<HANDLE>(-1), PROCESS_DEBUG_FLAGS, &flags, 4, nullptr);
+    return st == 0 && flags == 1;
+}
+
+bool nt_selftest(uint8_t* base) {
+    if (!base || profile::GETPROC_RVA == 0) return false;
+    auto* slot = reinterpret_cast<void* const*>(base + profile::GETPROC_RVA);
+    return nt_install_check(*slot);
+}
+
+bool hook(const char* name, void* real, void** out) {
+    if (!name || !out) return false;
+    size_t n = 0;
+    while (name[n] != '\0') {
+        if (++n > 96) return false;
+    }
+    uintptr_t hwid_wrap = hwid::wrap_import(name, reinterpret_cast<uintptr_t>(real));
+    if (hwid_wrap != 0) {
+        *out = reinterpret_cast<void*>(hwid_wrap);
+        return true;
+    }
+
+    struct Entry {
+        const char* sym;
+        std::atomic<void*>& slot;
+        void* wrap;
+    };
+    Entry table[] = {
+        {"VirtualQuery", g_vq, reinterpret_cast<void*>(&vq)},
+        {"VirtualProtect", g_vp, reinterpret_cast<void*>(&vp)},
+        {"IsDebuggerPresent", g_dbg, reinterpret_cast<void*>(&dbg)},
+        {"GetProcAddress", g_gpa, reinterpret_cast<void*>(&gpa)},
+        {"CreateToolhelp32Snapshot", g_snap, reinterpret_cast<void*>(&snap)},
+        {"K32EnumProcessModules", g_enum, reinterpret_cast<void*>(&enum_mods)},
+        {"EnumProcessModules", g_enum, reinterpret_cast<void*>(&enum_mods)},
+        {"K32EnumProcessModulesEx", g_enum_ex, reinterpret_cast<void*>(&enum_mods_ex)},
+        {"EnumProcessModulesEx", g_enum_ex, reinterpret_cast<void*>(&enum_mods_ex)},
+        {"Module32FirstW", g_mod32fw, reinterpret_cast<void*>(&mod32_first_w)},
+        {"Module32NextW", g_mod32nw, reinterpret_cast<void*>(&mod32_next_w)},
+        {"Module32First", g_mod32fa, reinterpret_cast<void*>(&mod32_first_a)},
+        {"Module32Next", g_mod32na, reinterpret_cast<void*>(&mod32_next_a)},
+        {"GetModuleHandleW", g_mhw, reinterpret_cast<void*>(&mhw)},
+        {"GetModuleHandleA", g_mha, reinterpret_cast<void*>(&mha)},
+        {"GetModuleHandleExW", g_mhx, reinterpret_cast<void*>(&mhx)},
+        {"GetModuleHandleExA", g_mhxa, reinterpret_cast<void*>(&mhxa)},
+        {"OpenProcess", g_open, reinterpret_cast<void*>(&open_proc)},
+        {"RtlLookupFunctionEntry", g_lookup, reinterpret_cast<void*>(&lookup)},
+        {"RtlCaptureStackBackTrace", g_capbt, reinterpret_cast<void*>(&cap_bt)},
+        {"GetTickCount64", g_tick, reinterpret_cast<void*>(&tick)},
+        {"QueryPerformanceCounter", g_qpc, reinterpret_cast<void*>(&qpc)},
+        {"WSASendTo", g_wsasendto, reinterpret_cast<void*>(&wsa_send_to)},
+        {"sendto", g_sendto, reinterpret_cast<void*>(&send_to)},
+        {"#20", g_sendto, reinterpret_cast<void*>(&send_to)},
+        {"NtQuerySystemInformation", g_ntqsi, reinterpret_cast<void*>(&nt_qsi)},
+        {"NtQueryVirtualMemory", g_ntqvm, reinterpret_cast<void*>(&nt_qvm)},
+        {"CheckRemoteDebuggerPresent", g_crdp, reinterpret_cast<void*>(&crdp)},
+        {"NtQueryInformationProcess", g_ntqip, reinterpret_cast<void*>(&nt_qip)},
+        {"NtQueryInformationThread", g_ntqit, reinterpret_cast<void*>(&nt_qit)},
+        {"NtQueryObject", g_ntqo, reinterpret_cast<void*>(&nt_qo)},
+        {"NtGetContextThread", g_ntgct, reinterpret_cast<void*>(&nt_gct)},
+        {"NtSetInformationThread", g_ntsit, reinterpret_cast<void*>(&nt_sit)},
+        {"NtOpenSection", g_ntopensec, reinterpret_cast<void*>(&nt_open_sec)},
+    };
+    for (auto& e : table) {
+        if (std::strcmp(name, e.sym) == 0) {
+            store_once(e.slot, real);
+            *out = e.wrap;
+            return true;
+        }
+    }
+    return false;
+}
+
+uintptr_t wrapper_for(const char* symbol) {
+    if (!symbol) return 0;
+    struct Entry {
+        const char* sym;
+        void* wrap;
+    };
+    static const Entry table[] = {
+        {"VirtualQuery", reinterpret_cast<void*>(&vq)},
+        {"VirtualProtect", reinterpret_cast<void*>(&vp)},
+        {"IsDebuggerPresent", reinterpret_cast<void*>(&dbg)},
+        {"GetProcAddress", reinterpret_cast<void*>(&gpa)},
+        {"CreateToolhelp32Snapshot", reinterpret_cast<void*>(&snap)},
+        {"K32EnumProcessModules", reinterpret_cast<void*>(&enum_mods)},
+        {"EnumProcessModules", reinterpret_cast<void*>(&enum_mods)},
+        {"K32EnumProcessModulesEx", reinterpret_cast<void*>(&enum_mods_ex)},
+        {"EnumProcessModulesEx", reinterpret_cast<void*>(&enum_mods_ex)},
+        {"Module32FirstW", reinterpret_cast<void*>(&mod32_first_w)},
+        {"Module32NextW", reinterpret_cast<void*>(&mod32_next_w)},
+        {"Module32First", reinterpret_cast<void*>(&mod32_first_a)},
+        {"Module32Next", reinterpret_cast<void*>(&mod32_next_a)},
+        {"GetModuleHandleW", reinterpret_cast<void*>(&mhw)},
+        {"GetModuleHandleA", reinterpret_cast<void*>(&mha)},
+        {"GetModuleHandleExW", reinterpret_cast<void*>(&mhx)},
+        {"GetModuleHandleExA", reinterpret_cast<void*>(&mhxa)},
+        {"OpenProcess", reinterpret_cast<void*>(&open_proc)},
+        {"RtlLookupFunctionEntry", reinterpret_cast<void*>(&lookup)},
+        {"RtlCaptureStackBackTrace", reinterpret_cast<void*>(&cap_bt)},
+        {"GetTickCount64", reinterpret_cast<void*>(&tick)},
+        {"QueryPerformanceCounter", reinterpret_cast<void*>(&qpc)},
+        {"WSASendTo", reinterpret_cast<void*>(&wsa_send_to)},
+        {"sendto", reinterpret_cast<void*>(&send_to)},
+        {"#20", reinterpret_cast<void*>(&send_to)},
+        {"NtQuerySystemInformation", reinterpret_cast<void*>(&nt_qsi)},
+        {"NtQueryVirtualMemory", reinterpret_cast<void*>(&nt_qvm)},
+        {"CheckRemoteDebuggerPresent", reinterpret_cast<void*>(&crdp)},
+        {"NtQueryInformationProcess", reinterpret_cast<void*>(&nt_qip)},
+        {"NtQueryInformationThread", reinterpret_cast<void*>(&nt_qit)},
+        {"NtQueryObject", reinterpret_cast<void*>(&nt_qo)},
+        {"NtGetContextThread", reinterpret_cast<void*>(&nt_gct)},
+        {"NtSetInformationThread", reinterpret_cast<void*>(&nt_sit)},
+        {"NtOpenSection", reinterpret_cast<void*>(&nt_open_sec)},
+    };
+    for (const auto& e : table) {
+        if (std::strcmp(symbol, e.sym) == 0) {
+            return reinterpret_cast<uintptr_t>(e.wrap);
+        }
+    }
+    return 0;
+}
+
+} // namespace probes

@@ -1,0 +1,311 @@
+#include "config.hpp"
+#include "detlog.hpp"
+#include "hooks.hpp"
+#include "hwid.hpp"
+#include "image.hpp"
+#include "init.hpp"
+#include "probes.hpp"
+#include "profile.hpp"
+#include "services.hpp"
+#include "state.hpp"
+#include "util.hpp"
+#include "violation.hpp"
+#include "win.hpp"
+#include "zstd.hpp"
+
+#include <cstdio>
+#include <cstring>
+#include <vector>
+
+namespace {
+
+int g_pass = 0;
+int g_fail = 0;
+
+#define CHECK(cond)                                                                                                    \
+    do {                                                                                                               \
+        if (!(cond)) {                                                                                                 \
+            std::printf("FAIL [%s:%d]: %s\n", __FILE__, __LINE__, #cond);                                              \
+            ++g_fail;                                                                                                  \
+            return;                                                                                                    \
+        }                                                                                                              \
+    } while (0)
+
+void test_config() {
+    bool v = false;
+    CHECK(config::parse_bool_str(L"1", 1, v) && v);
+    CHECK(config::parse_bool_str(L"0", 1, v) && !v);
+    CHECK(config::parse_bool_str(L"TRUE", 4, v) && v);
+    CHECK(config::parse_bool_str(L"off", 3, v) && !v);
+    CHECK(!config::parse_bool_str(L"1", 0, v));
+
+    uint32_t s1 = 0, s2 = 0, s3 = 0;
+    CHECK(config::parse_seed_str(L"0x1234ABCD", 10, s1) && s1 == 0x1234ABCDu);
+    CHECK(config::parse_seed_str(L"main-account", 12, s2) && s2 != 0);
+    CHECK(config::parse_seed_str(L"main-account", 12, s3) && s2 == s3);
+    CHECK(!config::parse_seed_str(L"   ", 3, s3));
+
+    config::ConfigValues cfg{};
+    config::init_defaults(cfg);
+    const char ini[] = "# comment\n"
+                       "[general]\n"
+                       "debug_log = true\n"
+                       "debug_console = true\n"
+                       "rotate_hwid = off\n"
+                       "stealth = 0\n"
+                       "status_file = yes\n"
+                       "module_dll = \"C:\\Mods\\custom.dll\"\n"
+                       "hwid_seed = 0xCAFEBABE\n";
+    config::parse_ini_text(ini, sizeof(ini) - 1, cfg);
+    CHECK((cfg.bits & (1u << 10)) != 0);
+    CHECK(wcscmp(cfg.module_dll, L"C:\\Mods\\custom.dll") == 0);
+    CHECK(cfg.has_hwid_seed && cfg.hwid_seed == 0xCAFEBABEu);
+
+    const char json[] = "{\"UserId\":\"987654321\",\"Username\":\"TestPlayer\",\"DisplayName\":\"Test Display\"}";
+    char jbuf[64]{};
+    CHECK(detlog::extract_json_field(json, sizeof(json) - 1, "Username", jbuf, sizeof(jbuf)));
+    CHECK(std::strcmp(jbuf, "TestPlayer") == 0);
+    CHECK(detlog::extract_json_field(json, sizeof(json) - 1, "UserId", jbuf, sizeof(jbuf)));
+    CHECK(std::strcmp(jbuf, "987654321") == 0);
+
+    const char reset_ini[] = "hwid_seed = auto\n";
+    config::parse_ini_text(reset_ini, sizeof(reset_ini) - 1, cfg);
+    CHECK(!cfg.has_hwid_seed);
+    ++g_pass;
+}
+
+void test_util() {
+    uint32_t s = 0x12345678u;
+    CHECK(util::xors(s) == 0x87985AA5u);
+    CHECK(util::xors(s) == 0x155B24A3u);
+    CHECK(util::xors(s) == 0x4820F4C4u);
+
+    auto* mem = static_cast<uint8_t*>(VirtualAlloc(nullptr, 0x20000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+    CHECK(mem != nullptr);
+    uint8_t src[16] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+    CHECK(util::wr(mem + 123, src, sizeof(src), PAGE_READONLY));
+    CHECK(std::memcmp(mem + 123, src, sizeof(src)) == 0);
+    CHECK(util::wr_zero(mem + 123, 8, PAGE_READONLY));
+    for (int i = 0; i < 8; ++i)
+        CHECK(mem[123 + i] == 0);
+    CHECK(util::jmp_rel(mem + 0x1000, mem + 0x10000, PAGE_EXECUTE_READ));
+    CHECK(mem[0x1000] == 0xE9);
+    CHECK(util::cfg(mem));
+    VirtualFree(mem, 0, MEM_RELEASE);
+
+    auto joined = util::path(L"C:\\Games\\Roblox", 15, L"module.dll", 10);
+    CHECK(wcscmp(joined.data(), L"C:\\Games\\Roblox\\module.dll") == 0);
+    ++g_pass;
+}
+
+void test_hwid() {
+    const uint8_t tag[] = "emu-4080-hwid-v1";
+    const uint8_t a[] = "guid-a";
+    const uint8_t b[] = "guid-b";
+    uint32_t s1 = hwid::derive_seed(tag, sizeof(tag) - 1, a, sizeof(a) - 1);
+    uint32_t s2 = hwid::derive_seed(tag, sizeof(tag) - 1, a, sizeof(a) - 1);
+    uint32_t s3 = hwid::derive_seed(tag, sizeof(tag) - 1, b, sizeof(b) - 1);
+    CHECK(s1 != 0 && s1 == s2 && s1 != s3);
+    ++g_pass;
+}
+
+void test_hooks() {
+    const char* k1 = "PostLoginUserID";
+    const char* k2 = "browserTrackerId";
+    hooks::Sv sv1{reinterpret_cast<const uint8_t*>(k1), 15};
+    hooks::Sv sv2{reinterpret_cast<const uint8_t*>(k2), 16};
+    hooks::Sv sv_ord{reinterpret_cast<const uint8_t*>(uintptr_t(42)), 15};
+    CHECK(hooks::id_kind(&sv1) == 2);
+    CHECK(hooks::id_kind(&sv2) == 1);
+    CHECK(hooks::id_kind(&sv_ord) == 0);
+
+    const char* val = "123456-abcdef";
+    auto out = hooks::spoof_value(1, 0x12345678u, reinterpret_cast<const uint8_t*>(val), std::strlen(val));
+    CHECK(out.size() == std::strlen(val));
+    CHECK(out[6] == '-');
+
+    auto* mem = static_cast<uint8_t*>(VirtualAlloc(nullptr, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+    CHECK(mem != nullptr);
+    uint8_t expect[16]{};
+    uint8_t desire[16]{};
+    for (int i = 0; i < 16; ++i) {
+        expect[i] = static_cast<uint8_t>(i + 1);
+        desire[i] = static_cast<uint8_t>(0xA0 + i);
+    }
+    std::memcpy(mem, expect, 16);
+    CHECK(hooks::cas128_test(mem, expect, desire));
+    CHECK(std::memcmp(mem, desire, 16) == 0);
+    VirtualFree(mem, 0, MEM_RELEASE);
+    ++g_pass;
+}
+
+void test_probes() {
+    CHECK(probes::wrapper_for("VirtualQuery") != 0);
+    CHECK(probes::wrapper_for("NtQueryInformationProcess") != 0);
+    CHECK(probes::wrapper_for("Module32FirstW") != 0);
+    CHECK(probes::wrapper_for("Module32NextW") != 0);
+    CHECK(probes::wrapper_for("GetModuleHandleExA") != 0);
+    CHECK(probes::wrapper_for("K32EnumProcessModulesEx") != 0);
+    CHECK(probes::wrapper_for("NtQueryInformationThread") != 0);
+    CHECK(probes::wrapper_for("RtlCaptureStackBackTrace") != 0);
+    CHECK(probes::wrapper_for("NtOpenSection") != 0);
+    CHECK(probes::wrapper_for("NonExistent") == 0);
+
+    CHECK(probes::smooth_timing_step(1000, 1016, 1000, 2000, 16) == 1016);
+    CHECK(probes::smooth_timing_step(1016, 10000, 1016, 2000, 16) == 1032);
+    CHECK(probes::smooth_timing_step(1000, 990, 1000, 2000, 16) == 1000);
+    CHECK(reinterpret_cast<uintptr_t>(image::proc_name_for_symbol("#412")) == 412);
+    CHECK(std::strcmp(image::proc_name_for_symbol("VirtualQuery"), "VirtualQuery") == 0);
+
+    state::clear_hidden_regions();
+    state::set_hidden_module(0x10000000ULL, 0x20000);
+    state::set_hidden_module(0x20000000ULL, 0x30000);
+    state::set_id_tramp(0x30000000ULL, 0x1000);
+    CHECK(state::is_hidden_addr(0x10001234ULL));
+    CHECK(state::is_hidden_addr(0x20020000ULL));
+    CHECK(state::is_hidden_addr(0x30000100ULL));
+    CHECK(!state::is_hidden_addr(0x40000000ULL));
+    CHECK(state::is_hidden_base(0x10000000ULL));
+    CHECK(state::is_hidden_base(0x20000000ULL));
+    CHECK(!state::is_hidden_base(0x10001234ULL));
+
+    CHECK(probes::is_self_module_name_a("C:\\Games\\MODULE.DLL"));
+    CHECK(probes::is_self_module_name_w(L"module.dll"));
+    CHECK(!probes::is_self_module_name_a("kernel32.dll"));
+    ++g_pass;
+}
+
+void test_services() {
+    // Open BCrypt SHA-256 for challenge test
+    BCRYPT_ALG_HANDLE alg = nullptr;
+    CHECK(BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) >= 0);
+    uint32_t obj_len = 0;
+    ULONG got = 0;
+    CHECK(BCryptGetProperty(alg, BCRYPT_OBJECT_LENGTH, reinterpret_cast<PUCHAR>(&obj_len), sizeof(obj_len), &got, 0) >=
+          0);
+    state::set_hash(alg, obj_len);
+    state::set_t0(100);
+    state::set_t1(200);
+
+    auto* img_mem = static_cast<uint8_t*>(
+        VirtualAlloc(nullptr, profile::TEXT_MAP + 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+    CHECK(img_mem != nullptr);
+    uint64_t stack_buf[32]{};
+
+    // Test Callbacks1 (index 0)
+    {
+        const auto& r = profile::RULES[0];
+        uint8_t args[0x40]{};
+        CONTEXT cx{};
+        cx.Rcx = reinterpret_cast<uintptr_t>(args);
+        cx.Rdx = 0x18;
+        LONG res = services::run_veh_test(static_cast<uint64_t>(static_cast<int64_t>(r.fault)), r.ret_rva,
+                                          img_mem + r.ret_rva, stack_buf, &cx);
+        CHECK(res == EXCEPTION_CONTINUE_EXECUTION);
+        CHECK(cx.Rax == r.ok_rax);
+        CHECK(*reinterpret_cast<uint32_t*>(args) == 2);
+    }
+
+    // Test Challenge1 (index 12)
+    {
+        const auto& r = profile::RULES[12];
+        uint8_t args[0x100]{};
+        uint32_t len_out = 0;
+        stack_buf[0x28 / 8] = services::CHALLENGE_CAP;
+        stack_buf[0x30 / 8] = reinterpret_cast<uintptr_t>(&len_out);
+        CONTEXT cx{};
+        cx.Rcx = r.rcx_match;
+        cx.R9 = reinterpret_cast<uintptr_t>(args);
+        LONG res = services::run_veh_test(static_cast<uint64_t>(static_cast<int64_t>(r.fault)), r.ret_rva,
+                                          img_mem + r.ret_rva, stack_buf, &cx);
+        CHECK(res == EXCEPTION_CONTINUE_EXECUTION);
+        CHECK(len_out == services::CHALLENGE_CAP);
+        uint8_t digest[32]{};
+        CHECK(services::hash(args + 0x20, 0xA0, digest));
+        CHECK(std::memcmp(args, digest, 32) == 0);
+    }
+
+    VirtualFree(img_mem, 0, MEM_RELEASE);
+    ++g_pass;
+}
+
+void test_violation() {
+    auto* base = static_cast<uint8_t*>(VirtualAlloc(nullptr, 0x9400000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    CHECK(base != nullptr);
+    uintptr_t b = reinterpret_cast<uintptr_t>(base);
+    uintptr_t sched = b + 0x10000;
+    uintptr_t job = b + 0x20000;
+    uintptr_t ctx = b + 0x30000;
+    uintptr_t slots = b + 0x70000;
+    *reinterpret_cast<uint64_t*>(b + profile::RAW_TASKSCHEDULER) = sched;
+    *reinterpret_cast<uint64_t*>(sched + profile::JOB_START) = slots;
+    *reinterpret_cast<uint64_t*>(sched + profile::JOB_START + 8) = slots + 8;
+    *reinterpret_cast<uint64_t*>(slots) = job;
+    *reinterpret_cast<uint64_t*>(job + 0x1C0) = ctx;
+    *reinterpret_cast<uint8_t*>(ctx + 0xBC4) = 1;
+    *reinterpret_cast<uint32_t*>(ctx + 0x15E8) = 5;
+
+    uintptr_t found = 0;
+    CHECK(violation::from_heartbeat_job(b, found) && found == ctx);
+    VirtualFree(base, 0, MEM_RELEASE);
+
+    violation::Snapshot vs{};
+    violation::snapshot(vs);
+    CHECK(!vs.ctx_found);
+
+    detlog::det(detlog::DetSource::Hyperion, detlog::DetKind::DebugCheck, detlog::DetVerdict::Suspicious, 0x1234, 0, 0,
+                0, 0);
+    detlog::Stats ds{};
+    detlog::det_stats(ds);
+    CHECK(ds.total >= 1 && ds.suspicious >= 1 && ds.debug_checks >= 1);
+    CHECK(ds.last_kind == detlog::DetKind::DebugCheck && ds.last_verdict == detlog::DetVerdict::Suspicious);
+    ++g_pass;
+}
+
+void test_init_scan() {
+    uint64_t arr[8] = {1, 0xAABB, 3, 0xAABB, 5, 6, 7, 8};
+    uint64_t cur = reinterpret_cast<uintptr_t>(arr);
+    uint32_t hits = init::scan(cur, cur + sizeof(arr), 0xAABB, 0xCCDD);
+    CHECK(hits == 2 && arr[1] == 0xCCDD && arr[3] == 0xCCDD);
+    ++g_pass;
+}
+
+void test_zstd_payload() {
+    HANDLE f = CreateFileW(L"assets\\payload.zst", GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    CHECK(f != INVALID_HANDLE_VALUE);
+    LARGE_INTEGER sz{};
+    CHECK(GetFileSizeEx(f, &sz) && sz.QuadPart > 0);
+    std::vector<uint8_t> comp(static_cast<size_t>(sz.QuadPart));
+    DWORD got = 0;
+    CHECK(ReadFile(f, comp.data(), static_cast<DWORD>(comp.size()), &got, nullptr) && got == comp.size());
+    CloseHandle(f);
+
+    std::vector<uint8_t> decomp;
+    CHECK(zstd::decompress(comp.data(), comp.size(), decomp, profile::PAYLOAD_SIZE));
+    CHECK(decomp.size() == profile::PAYLOAD_SIZE);
+
+    uint8_t digest[32]{};
+    CHECK(services::hash(decomp.data(), decomp.size(), digest));
+    char hex[65]{};
+    for (int i = 0; i < 32; ++i)
+        snprintf(hex + i * 2, 3, "%02x", digest[i]);
+    CHECK(std::strcmp(hex, profile::PAYLOAD_RESTORE_SHA256) == 0);
+    ++g_pass;
+}
+
+} // namespace
+
+int main() {
+    test_config();
+    test_util();
+    test_hwid();
+    test_hooks();
+    test_probes();
+    test_services();
+    test_violation();
+    test_init_scan();
+    test_zstd_payload();
+    std::printf("C++ tests: %d passed, %d failed\n", g_pass, g_fail);
+    return g_fail == 0 ? 0 : 1;
+}
