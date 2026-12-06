@@ -24,12 +24,13 @@ constexpr uint32_t BIT_LOAD_MODULE = 1u << 7;
 constexpr uint32_t BIT_STEALTH = 1u << 8;
 constexpr uint32_t BIT_STATUS_FILE = 1u << 9;
 constexpr uint32_t BIT_DEBUG_CONSOLE = 1u << 10;
+constexpr uint32_t BIT_MULTI_INSTANCE = 1u << 11;
 
 constexpr uint32_t DEFAULT_BITS =
     (DEBUG_LOG ? BIT_DEBUG : 0u) | (DEBUG_CONSOLE ? BIT_DEBUG_CONSOLE : 0u) | (ROTATE_HWID ? BIT_ROTATE : 0u) |
     (TLS_ENABLE ? BIT_TLS : 0u) | (MUX_WRITE ? BIT_MUX : 0u) | (VIOLATION_ENABLE ? BIT_VIOLATION : 0u) |
     (RAND_HWID ? BIT_RAND_HWID : 0u) | (RAND_ID ? BIT_RAND_ID : 0u) | (LOAD_MODULE ? BIT_LOAD_MODULE : 0u) |
-    (STEALTH ? BIT_STEALTH : 0u) | (STATUS_FILE ? BIT_STATUS_FILE : 0u);
+    (STEALTH ? BIT_STEALTH : 0u) | (STATUS_FILE ? BIT_STATUS_FILE : 0u) | (MULTI_INSTANCE ? BIT_MULTI_INSTANCE : 0u);
 
 std::atomic<uint32_t> g_bits{DEFAULT_BITS};
 std::atomic<bool> g_has_seed{false};
@@ -160,6 +161,7 @@ void apply_ini_kv(ConfigValues& out, const char* key, size_t klen, const char* v
         {"rand_hwid", BIT_RAND_HWID},     {"rand_id", BIT_RAND_ID},
         {"load_module", BIT_LOAD_MODULE}, {"stealth", BIT_STEALTH},
         {"status_file", BIT_STATUS_FILE},
+        {"multi_instance", BIT_MULTI_INSTANCE},
     };
 
     for (const auto& bk : BOOL_KEYS) {
@@ -241,6 +243,7 @@ BOOL CALLBACK init_once_cb(PINIT_ONCE, PVOID, PVOID*) {
         {L"LoadModule", L"EMU_LOAD_MODULE", BIT_LOAD_MODULE},
         {L"Stealth", L"EMU_STEALTH", BIT_STEALTH},
         {L"StatusFile", L"EMU_STATUS_FILE", BIT_STATUS_FILE},
+        {L"MultiInstance", L"EMU_MULTI_INSTANCE", BIT_MULTI_INSTANCE},
     };
 
     // 1. Registry overrides
@@ -440,6 +443,9 @@ bool stealth() {
 }
 bool status_file() {
     return is_on(BIT_STATUS_FILE);
+}
+bool multi_instance() {
+    return is_on(BIT_MULTI_INSTANCE);
 }
 const wchar_t* module_dll() {
     return g_module_dll;

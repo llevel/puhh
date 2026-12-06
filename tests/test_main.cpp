@@ -149,6 +149,10 @@ void test_probes() {
     CHECK(probes::wrapper_for("NtQueryInformationThread") != 0);
     CHECK(probes::wrapper_for("RtlCaptureStackBackTrace") != 0);
     CHECK(probes::wrapper_for("NtOpenSection") != 0);
+    CHECK(probes::wrapper_for("RtlPcToFileHeader") != 0);
+    CHECK(probes::wrapper_for("CreateEventA") != 0);
+    CHECK(probes::wrapper_for("CreateMutexA") != 0);
+    CHECK(probes::wrapper_for("CreateMutexW") != 0);
     CHECK(probes::wrapper_for("NonExistent") == 0);
 
     CHECK(probes::smooth_timing_step(1000, 1016, 1000, 2000, 16) == 1016);

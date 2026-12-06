@@ -9,7 +9,9 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cstdio>
 #include <cstring>
+#include <cwchar>
 
 namespace probes {
 
@@ -30,6 +32,11 @@ using Mod32WFn = BOOL(WINAPI*)(HANDLE, LPMODULEENTRY32W);
 using Mod32AFn = BOOL(WINAPI*)(HANDLE, LPMODULEENTRY32);
 using OpenProcFn = HANDLE(WINAPI*)(DWORD, BOOL, DWORD);
 using LookupFn = PVOID(WINAPI*)(DWORD64, PDWORD64, PVOID);
+using PcToFileHdrFn = PVOID(WINAPI*)(PVOID, PVOID*);
+using CreateEventAFn = HANDLE(WINAPI*)(LPSECURITY_ATTRIBUTES, BOOL, BOOL, LPCSTR);
+using CreateEventWFn = HANDLE(WINAPI*)(LPSECURITY_ATTRIBUTES, BOOL, BOOL, LPCWSTR);
+using CreateMutexAFn = HANDLE(WINAPI*)(LPSECURITY_ATTRIBUTES, BOOL, LPCSTR);
+using CreateMutexWFn = HANDLE(WINAPI*)(LPSECURITY_ATTRIBUTES, BOOL, LPCWSTR);
 using CapBtFn = USHORT(WINAPI*)(ULONG, ULONG, PVOID*, PULONG);
 using Tick64Fn = ULONGLONG(WINAPI*)();
 using QpcFn = BOOL(WINAPI*)(LARGE_INTEGER*);
@@ -78,6 +85,11 @@ std::atomic<void*> g_mod32fa{nullptr};
 std::atomic<void*> g_mod32na{nullptr};
 std::atomic<void*> g_open{nullptr};
 std::atomic<void*> g_lookup{nullptr};
+std::atomic<void*> g_pctofh{nullptr};
+std::atomic<void*> g_create_ev_a{nullptr};
+std::atomic<void*> g_create_ev_w{nullptr};
+std::atomic<void*> g_create_mtx_a{nullptr};
+std::atomic<void*> g_create_mtx_w{nullptr};
 std::atomic<void*> g_capbt{nullptr};
 std::atomic<void*> g_tick{nullptr};
 std::atomic<void*> g_qpc{nullptr};
@@ -467,6 +479,65 @@ USHORT WINAPI cap_bt(ULONG skip, ULONG capture, PVOID* backtrace, PULONG hash) {
     return n;
 }
 
+PVOID WINAPI pc_to_file_header(PVOID pc, PVOID* base_out) {
+    if (config::stealth() && is_hidden_addr(reinterpret_cast<uintptr_t>(pc))) {
+        if (base_out) *base_out = nullptr;
+        return nullptr;
+    }
+    auto fn = reinterpret_cast<PcToFileHdrFn>(g_pctofh.load(std::memory_order_acquire));
+    return fn ? fn(pc, base_out) : nullptr;
+}
+
+bool is_singleton_name_a(const char* name) {
+    if (!name || reinterpret_cast<uintptr_t>(name) <= 0xFFFF) return false;
+    return std::strstr(name, "ROBLOX_singleton") != nullptr;
+}
+
+bool is_singleton_name_w(const wchar_t* name) {
+    if (!name || reinterpret_cast<uintptr_t>(name) <= 0xFFFF) return false;
+    return std::wcsstr(name, L"ROBLOX_singleton") != nullptr;
+}
+
+HANDLE WINAPI create_event_a(LPSECURITY_ATTRIBUTES sa, BOOL manual, BOOL initial, LPCSTR name) {
+    auto fn = reinterpret_cast<CreateEventAFn>(g_create_ev_a.load(std::memory_order_acquire));
+    char buf[128]{};
+    if (config::multi_instance() && is_singleton_name_a(name)) {
+        std::snprintf(buf, sizeof(buf), "%s_%lu", name, GetCurrentProcessId());
+        name = buf;
+    }
+    return fn ? fn(sa, manual, initial, name) : nullptr;
+}
+
+HANDLE WINAPI create_event_w(LPSECURITY_ATTRIBUTES sa, BOOL manual, BOOL initial, LPCWSTR name) {
+    auto fn = reinterpret_cast<CreateEventWFn>(g_create_ev_w.load(std::memory_order_acquire));
+    wchar_t buf[128]{};
+    if (config::multi_instance() && is_singleton_name_w(name)) {
+        swprintf_s(buf, L"%s_%lu", name, GetCurrentProcessId());
+        name = buf;
+    }
+    return fn ? fn(sa, manual, initial, name) : nullptr;
+}
+
+HANDLE WINAPI create_mutex_a(LPSECURITY_ATTRIBUTES sa, BOOL owner, LPCSTR name) {
+    auto fn = reinterpret_cast<CreateMutexAFn>(g_create_mtx_a.load(std::memory_order_acquire));
+    char buf[128]{};
+    if (config::multi_instance() && is_singleton_name_a(name)) {
+        std::snprintf(buf, sizeof(buf), "%s_%lu", name, GetCurrentProcessId());
+        name = buf;
+    }
+    return fn ? fn(sa, owner, name) : nullptr;
+}
+
+HANDLE WINAPI create_mutex_w(LPSECURITY_ATTRIBUTES sa, BOOL owner, LPCWSTR name) {
+    auto fn = reinterpret_cast<CreateMutexWFn>(g_create_mtx_w.load(std::memory_order_acquire));
+    wchar_t buf[128]{};
+    if (config::multi_instance() && is_singleton_name_w(name)) {
+        swprintf_s(buf, L"%s_%lu", name, GetCurrentProcessId());
+        name = buf;
+    }
+    return fn ? fn(sa, owner, name) : nullptr;
+}
+
 uint64_t smooth_atomic_clock(std::atomic<uint64_t>& prev_real_a, std::atomic<uint64_t>& prev_virt_a, uint64_t cur_real,
                              uint64_t max_jump, uint64_t clamp_step) {
     uint64_t pr = prev_real_a.load(std::memory_order_acquire);
@@ -797,6 +868,11 @@ bool hook(const char* name, void* real, void** out) {
         {"GetModuleHandleExA", g_mhxa, reinterpret_cast<void*>(&mhxa)},
         {"OpenProcess", g_open, reinterpret_cast<void*>(&open_proc)},
         {"RtlLookupFunctionEntry", g_lookup, reinterpret_cast<void*>(&lookup)},
+        {"RtlPcToFileHeader", g_pctofh, reinterpret_cast<void*>(&pc_to_file_header)},
+        {"CreateEventA", g_create_ev_a, reinterpret_cast<void*>(&create_event_a)},
+        {"CreateEventW", g_create_ev_w, reinterpret_cast<void*>(&create_event_w)},
+        {"CreateMutexA", g_create_mtx_a, reinterpret_cast<void*>(&create_mutex_a)},
+        {"CreateMutexW", g_create_mtx_w, reinterpret_cast<void*>(&create_mutex_w)},
         {"RtlCaptureStackBackTrace", g_capbt, reinterpret_cast<void*>(&cap_bt)},
         {"GetTickCount64", g_tick, reinterpret_cast<void*>(&tick)},
         {"QueryPerformanceCounter", g_qpc, reinterpret_cast<void*>(&qpc)},
@@ -849,6 +925,11 @@ uintptr_t wrapper_for(const char* symbol) {
         {"GetModuleHandleExA", reinterpret_cast<void*>(&mhxa)},
         {"OpenProcess", reinterpret_cast<void*>(&open_proc)},
         {"RtlLookupFunctionEntry", reinterpret_cast<void*>(&lookup)},
+        {"RtlPcToFileHeader", reinterpret_cast<void*>(&pc_to_file_header)},
+        {"CreateEventA", reinterpret_cast<void*>(&create_event_a)},
+        {"CreateEventW", reinterpret_cast<void*>(&create_event_w)},
+        {"CreateMutexA", reinterpret_cast<void*>(&create_mutex_a)},
+        {"CreateMutexW", reinterpret_cast<void*>(&create_mutex_w)},
         {"RtlCaptureStackBackTrace", reinterpret_cast<void*>(&cap_bt)},
         {"GetTickCount64", reinterpret_cast<void*>(&tick)},
         {"QueryPerformanceCounter", reinterpret_cast<void*>(&qpc)},
