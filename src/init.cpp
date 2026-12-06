@@ -88,22 +88,10 @@ bool has_path_ci(const std::vector<std::wstring>& list, const std::wstring& p) {
     return false;
 }
 
-void collect_module_paths(std::vector<std::wstring>& out) {
+void collect_module_paths(std::vector<std::wstring>& out, bool& has_dir_mods) {
     size_t dlen = 0;
     const wchar_t* d = state::dir(dlen);
-
-    for (const auto& entry : config::parse_module_list(config::module_dll())) {
-        std::wstring full_s;
-        if (is_abs_path(entry.c_str(), entry.size())) {
-            full_s = entry;
-        } else {
-            auto joined = util::path(d, dlen, entry.c_str(), entry.size());
-            if (!joined.empty()) full_s.assign(joined.data());
-        }
-        if (!full_s.empty() && full_s.size() < MAX_PATH && !has_path_ci(out, full_s)) {
-            out.push_back(full_s);
-        }
-    }
+    has_dir_mods = false;
 
     if (d && dlen > 0) {
         auto mod_dir = util::path(d, dlen, L"modules", 7);
@@ -121,6 +109,7 @@ void collect_module_paths(std::vector<std::wstring>& out) {
                             std::wstring full_s(fpath.data());
                             if (!has_path_ci(out, full_s)) {
                                 out.push_back(full_s);
+                                has_dir_mods = true;
                             }
                         }
                     } while (FindNextFileW(hf, &fd));
@@ -129,11 +118,33 @@ void collect_module_paths(std::vector<std::wstring>& out) {
             }
         }
     }
+
+    const wchar_t* spec = config::module_dll();
+    bool is_default_single = (_wcsicmp(spec, config::MODULE_DLL) == 0);
+    std::vector<std::wstring> cfg_paths;
+    for (const auto& entry : config::parse_module_list(spec)) {
+        std::wstring full_s;
+        if (is_abs_path(entry.c_str(), entry.size())) {
+            full_s = entry;
+        } else {
+            auto joined = util::path(d, dlen, entry.c_str(), entry.size());
+            if (!joined.empty()) full_s.assign(joined.data());
+        }
+        if (!full_s.empty() && full_s.size() < MAX_PATH && !has_path_ci(out, full_s)) {
+            DWORD tmp_err = 0;
+            if (is_default_single && has_dir_mods && !module_file_present(full_s.c_str(), tmp_err)) {
+                continue;
+            }
+            cfg_paths.push_back(full_s);
+        }
+    }
+    out.insert(out.begin(), cfg_paths.begin(), cfg_paths.end());
 }
 
 DWORD WINAPI lod(LPVOID) {
     std::vector<std::wstring> paths;
-    collect_module_paths(paths);
+    bool has_dir_mods = false;
+    collect_module_paths(paths, has_dir_mods);
     if (paths.empty()) {
         detlog::fatal("LODR FAIL no module path");
         detlog::set_module_status("bad_path", ERROR_BAD_PATHNAME);
