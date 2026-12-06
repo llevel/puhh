@@ -201,10 +201,24 @@ LONG CALLBACK veh_filter(EXCEPTION_POINTERS* pointers) {
         return EXCEPTION_CONTINUE_SEARCH;
     }
     const EXCEPTION_RECORD* rec = pointers->ExceptionRecord;
+    CONTEXT* cx = pointers->ContextRecord;
+    if ((rec->ExceptionCode == EXCEPTION_ILLEGAL_INSTRUCTION || rec->ExceptionCode == EXCEPTION_PRIV_INSTRUCTION) &&
+        cx->Rip != 0) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (VirtualQuery(reinterpret_cast<LPCVOID>(cx->Rip), &mbi, sizeof(mbi)) == sizeof(mbi) &&
+            mbi.State == MEM_COMMIT && mbi.Protect != PAGE_NOACCESS) {
+            const auto* ip = reinterpret_cast<const uint8_t*>(cx->Rip);
+            if (ip[0] == 0x0F && ip[1] == 0x01 && (ip[2] == 0xC1 || ip[2] == 0xD9)) {
+                cx->Rax = 0;
+                cx->Rip += 3;
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
+        }
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
     if (rec->ExceptionCode != EXCEPTION_ACCESS_VIOLATION) {
         return EXCEPTION_CONTINUE_SEARCH;
     }
-    CONTEXT* cx = pointers->ContextRecord;
     uint64_t fault = reinterpret_cast<uintptr_t>(rec->ExceptionAddress);
     if (static_cast<int64_t>(fault) < -0x1000) {
         return EXCEPTION_CONTINUE_SEARCH;

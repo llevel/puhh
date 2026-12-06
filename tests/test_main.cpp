@@ -161,6 +161,10 @@ void test_probes() {
     CHECK(probes::wrapper_for("Process32NextW") != 0);
     CHECK(probes::wrapper_for("FindWindowW") != 0);
     CHECK(probes::wrapper_for("FindWindowExW") != 0);
+    CHECK(probes::wrapper_for("QueryUnbiasedInterruptTime") != 0);
+    CHECK(probes::wrapper_for("GetSystemTimePreciseAsFileTime") != 0);
+    CHECK(probes::wrapper_for("GetSystemTimeAsFileTime") != 0);
+    CHECK(probes::wrapper_for("GetThreadContext") != 0);
     CHECK(probes::wrapper_for("NonExistent") == 0);
 
     CHECK(probes::smooth_timing_step(1000, 1016, 1000, 2000, 16) == 1016);
