@@ -21,6 +21,8 @@ bool lua(uint8_t* base);
 bool proxy(uint8_t* base);
 bool token(uint64_t& out);
 const char* proc_name_for_symbol(const char* symbol);
+bool is_iat_clean_symbol(const char* symbol);
+void* trampoline(void* target);
 
 inline constexpr uint8_t LUA_NEW[10] = {0xC7, 0x02, 0x07, 0x00, 0x00, 0x00, 0x48, 0x8B, 0xC2, 0xC3};
 

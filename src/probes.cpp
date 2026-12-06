@@ -2,6 +2,7 @@
 #include "config.hpp"
 #include "detlog.hpp"
 #include "hwid.hpp"
+#include "image.hpp"
 #include "profile.hpp"
 #include "state.hpp"
 #include "util.hpp"
@@ -349,10 +350,11 @@ FARPROC WINAPI gpa(HMODULE module, LPCSTR name) {
                     EMU_RETURN_ADDRESS(), pack_name(name), reinterpret_cast<uintptr_t>(r),
                     reinterpret_cast<uintptr_t>(module), 0);
     }
-    if (config::stealth() && r && reinterpret_cast<uintptr_t>(name) > 0xFFFF) {
+    if (config::stealth() && r && reinterpret_cast<uintptr_t>(name) > 0xFFFF &&
+        !image::is_iat_clean_symbol(name)) {
         void* wrapped = reinterpret_cast<void*>(r);
         if (hook(name, reinterpret_cast<void*>(r), &wrapped)) {
-            return reinterpret_cast<FARPROC>(wrapped);
+            return reinterpret_cast<FARPROC>(image::trampoline(wrapped));
         }
     }
     return r;
@@ -1253,8 +1255,8 @@ NTSTATUS WINAPI ldr_gpa(HMODULE mod, PVOID name_raw, ULONG ord, PVOID* out) {
             std::memcpy(sym, a->Buffer, a->Length);
             sym[a->Length] = '\0';
             void* wrapped = *out;
-            if (hook(sym, *out, &wrapped)) {
-                *out = wrapped;
+            if (!image::is_iat_clean_symbol(sym) && hook(sym, *out, &wrapped)) {
+                *out = image::trampoline(wrapped);
             }
         }
     }

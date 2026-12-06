@@ -9,10 +9,16 @@
 #include "zstd.hpp"
 
 #include <cstring>
+#include <mutex>
+#include <utility>
 
 namespace image {
 
 namespace {
+
+std::mutex g_pad_mu;
+size_t g_pad_off = 0;
+std::vector<std::pair<void*, void*>> g_pad_cache;
 
 bool file_head(uint32_t raw_offset, uint8_t out[32]) {
     wchar_t path[MAX_PATH]{};
@@ -181,13 +187,41 @@ const char* proc_name_for_symbol(const char* symbol) {
     return symbol;
 }
 
+bool is_iat_clean_symbol(const char* symbol) {
+    return config::iat_clean() && symbol &&
+           (std::strcmp(symbol, "VirtualQuery") == 0 ||
+            std::strcmp(symbol, "VirtualQueryEx") == 0 ||
+            std::strcmp(symbol, "GetThreadContext") == 0);
+}
+
+void* trampoline(void* target) {
+    if (!target) return nullptr;
+    std::lock_guard<std::mutex> lock(g_pad_mu);
+    for (const auto& entry : g_pad_cache) {
+        if (entry.first == target) return entry.second;
+    }
+    uint8_t* base = state::base();
+    if (!base || g_pad_off + 16 > profile::TEXT_PAD) return target;
+    uint8_t* stub = base + profile::TEXT_RVA + profile::TEXT_VSIZE + g_pad_off;
+    auto jmp = util::jmp_abs(target);
+    if (!util::wr(stub, jmp.data(), jmp.size(), PAGE_EXECUTE_READ) || !util::cfg(stub)) {
+        return target;
+    }
+    g_pad_off += 16;
+    g_pad_cache.emplace_back(target, stub);
+    return stub;
+}
+
 bool imp(uint8_t* base) {
     if (!base) return false;
+    {
+        std::lock_guard<std::mutex> lock(g_pad_mu);
+        g_pad_off = 0;
+        g_pad_cache.clear();
+    }
     const char* last = nullptr;
     HMODULE module = nullptr;
     bool skip = false;
-    uint8_t* pad_base = base + profile::TEXT_RVA + profile::TEXT_VSIZE;
-    size_t pad_off = 0;
 
     for (size_t i = 0; i < profile::IMPORT_COUNT; ++i) {
         const auto& it = profile::IMPORTS[i];
@@ -212,20 +246,9 @@ bool imp(uint8_t* base) {
             return false;
         }
         void* wrapped = reinterpret_cast<void*>(addr);
-        bool skip_iat_hook = config::iat_clean() &&
-            (std::strcmp(it.symbol, "VirtualQuery") == 0 ||
-             std::strcmp(it.symbol, "VirtualQueryEx") == 0 ||
-             std::strcmp(it.symbol, "GetThreadContext") == 0);
-        bool is_hooked = !skip_iat_hook && probes::hook(it.symbol, reinterpret_cast<void*>(addr), &wrapped);
-        uintptr_t val = reinterpret_cast<uintptr_t>(wrapped);
-        if (is_hooked && pad_off + 16 <= profile::TEXT_PAD) {
-            uint8_t* stub = pad_base + pad_off;
-            auto jmp = util::jmp_abs(wrapped);
-            if (util::wr(stub, jmp.data(), jmp.size(), PAGE_EXECUTE_READ) && util::cfg(stub)) {
-                val = reinterpret_cast<uintptr_t>(stub);
-                pad_off += 16;
-            }
-        }
+        bool is_hooked = !is_iat_clean_symbol(it.symbol) &&
+                         probes::hook(it.symbol, reinterpret_cast<void*>(addr), &wrapped);
+        uintptr_t val = reinterpret_cast<uintptr_t>(is_hooked ? trampoline(wrapped) : wrapped);
         if (!util::poke(base + it.slot_rva, reinterpret_cast<const uint8_t*>(&val), sizeof(val))) {
             detlog::fatal_fmt("FAIL imp poke %s!%s rva=0x%X", it.module, it.symbol, it.slot_rva);
             return false;
