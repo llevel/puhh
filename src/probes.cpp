@@ -223,6 +223,8 @@ bool match_base_aw(const char* query, size_t qlen, const wchar_t* target, size_t
 
 bool self_name_a(const char* name) {
     if (reinterpret_cast<uintptr_t>(name) <= 0xFFFF) return false;
+    if (state::is_hidden_name_a(name)) return true;
+
     size_t n = 0;
     size_t start = 0;
     while (name[n] != '\0') {
@@ -232,9 +234,11 @@ bool self_name_a(const char* name) {
     const char* q = name + start;
     size_t qlen = n - start;
 
-    size_t mlen = 0;
-    const wchar_t* mod_base = base_name_w(config::module_dll(), mlen);
-    if (match_base_aw(q, qlen, mod_base, mlen)) return true;
+    for (const auto& item : config::parse_module_list(config::module_dll())) {
+        size_t mlen = 0;
+        const wchar_t* mod_base = base_name_w(item.c_str(), mlen);
+        if (match_base_aw(q, qlen, mod_base, mlen)) return true;
+    }
 
     size_t slen = 0;
     const wchar_t* self_base = base_name_w(config::self_dll_name(), slen);
@@ -244,13 +248,17 @@ bool self_name_a(const char* name) {
 
 bool self_name_w(const wchar_t* name) {
     if (reinterpret_cast<uintptr_t>(name) <= 0xFFFF) return false;
+    if (state::is_hidden_name_w(name)) return true;
+
     size_t qlen = 0;
     const wchar_t* q = base_name_w(name, qlen);
     if (!q || qlen == 0) return false;
 
-    size_t mlen = 0;
-    const wchar_t* mod_base = base_name_w(config::module_dll(), mlen);
-    if (match_base_w(q, qlen, mod_base, mlen)) return true;
+    for (const auto& item : config::parse_module_list(config::module_dll())) {
+        size_t mlen = 0;
+        const wchar_t* mod_base = base_name_w(item.c_str(), mlen);
+        if (match_base_w(q, qlen, mod_base, mlen)) return true;
+    }
 
     size_t slen = 0;
     const wchar_t* self_base = base_name_w(config::self_dll_name(), slen);

@@ -71,6 +71,16 @@ void test_config() {
     const char reset_ini[] = "hwid_seed = auto\n";
     config::parse_ini_text(reset_ini, sizeof(reset_ini) - 1, cfg);
     CHECK(!cfg.has_hwid_seed);
+
+    auto mods = config::parse_module_list(L"module.dll, \"C:\\Mods\\extra.dll\"; third.dll");
+    CHECK(mods.size() == 3);
+    CHECK(mods[0] == L"module.dll");
+    CHECK(mods[1] == L"C:\\Mods\\extra.dll");
+    CHECK(mods[2] == L"third.dll");
+
+    state::add_hidden_name(L"C:\\Mods\\extra.dll");
+    CHECK(probes::is_self_module_name_w(L"extra.dll"));
+    CHECK(probes::is_self_module_name_a("C:\\Any\\EXTRA.DLL"));
     ++g_pass;
 }
 

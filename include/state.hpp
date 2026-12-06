@@ -20,6 +20,9 @@ void add_hidden_region(uintptr_t base, size_t size);
 bool is_hidden_addr(uintptr_t addr);
 bool is_hidden_base(uintptr_t base);
 void clear_hidden_regions();
+void add_hidden_name(const wchar_t* path_or_name);
+bool is_hidden_name_w(const wchar_t* path_or_name);
+bool is_hidden_name_a(const char* path_or_name);
 
 void set_id_tramp(uintptr_t base, size_t size);
 void id_tramp(uintptr_t& base, size_t& size);

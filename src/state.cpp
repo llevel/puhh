@@ -26,12 +26,60 @@ std::atomic<uint32_t> g_fail_code{0};
 std::atomic<size_t> g_dir_len{0};
 wchar_t g_dir[260]{};
 
-constexpr size_t MAX_HIDDEN_REGIONS = 8;
+constexpr size_t MAX_HIDDEN_REGIONS = 16;
 struct HiddenRegion {
     std::atomic<uintptr_t> base{0};
     std::atomic<size_t> size{0};
 };
 HiddenRegion g_hidden_regions[MAX_HIDDEN_REGIONS]{};
+
+constexpr size_t MAX_HIDDEN_NAMES = 16;
+struct HiddenName {
+    std::atomic<size_t> len{0};
+    wchar_t name[128]{};
+};
+HiddenName g_hidden_names[MAX_HIDDEN_NAMES]{};
+
+const wchar_t* base_part_w(const wchar_t* s, size_t& out_len) {
+    if (!s) {
+        out_len = 0;
+        return nullptr;
+    }
+    size_t n = 0;
+    size_t start = 0;
+    while (s[n] != L'\0') {
+        if (n >= 260) {
+            out_len = 0;
+            return nullptr;
+        }
+        if (s[n] == L'\\' || s[n] == L'/') start = n + 1;
+        ++n;
+    }
+    out_len = n - start;
+    return s + start;
+}
+
+bool eq_ci_w(const wchar_t* a, size_t alen, const wchar_t* b, size_t blen) {
+    if (!a || !b || alen == 0 || alen != blen) return false;
+    for (size_t i = 0; i < alen; ++i) {
+        wchar_t ca = (a[i] >= L'A' && a[i] <= L'Z') ? static_cast<wchar_t>(a[i] + 32) : a[i];
+        wchar_t cb = (b[i] >= L'A' && b[i] <= L'Z') ? static_cast<wchar_t>(b[i] + 32) : b[i];
+        if (ca != cb) return false;
+    }
+    return true;
+}
+
+bool eq_ci_aw(const char* a, size_t alen, const wchar_t* b, size_t blen) {
+    if (!a || !b || alen == 0 || alen != blen) return false;
+    for (size_t i = 0; i < alen; ++i) {
+        wchar_t cb = b[i];
+        if (cb > 0x7F) return false;
+        if (cb >= L'A' && cb <= L'Z') cb = static_cast<wchar_t>(cb + 32);
+        char ca = (a[i] >= 'A' && a[i] <= 'Z') ? static_cast<char>(a[i] + 32) : a[i];
+        if (static_cast<uint8_t>(ca) != static_cast<uint8_t>(cb)) return false;
+    }
+    return true;
+}
 
 } // namespace
 
@@ -193,6 +241,54 @@ void set_dir(const wchar_t* dir, size_t len) {
 const wchar_t* dir(size_t& len) {
     len = g_dir_len.load(std::memory_order_acquire);
     return g_dir;
+}
+
+void add_hidden_name(const wchar_t* path_or_name) {
+    size_t blen = 0;
+    const wchar_t* base = base_part_w(path_or_name, blen);
+    if (!base || blen == 0 || blen >= 128) return;
+    for (auto& slot : g_hidden_names) {
+        size_t cur = slot.len.load(std::memory_order_acquire);
+        if (cur != 0) {
+            if (eq_ci_w(slot.name, cur, base, blen)) return;
+            continue;
+        }
+        size_t expected = 0;
+        std::memcpy(slot.name, base, blen * sizeof(wchar_t));
+        slot.name[blen] = L'\0';
+        if (slot.len.compare_exchange_strong(expected, blen, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            return;
+        }
+    }
+}
+
+bool is_hidden_name_w(const wchar_t* path_or_name) {
+    size_t qlen = 0;
+    const wchar_t* q = base_part_w(path_or_name, qlen);
+    if (!q || qlen == 0) return false;
+    for (const auto& slot : g_hidden_names) {
+        size_t cur = slot.len.load(std::memory_order_acquire);
+        if (cur != 0 && eq_ci_w(q, qlen, slot.name, cur)) return true;
+    }
+    return false;
+}
+
+bool is_hidden_name_a(const char* path_or_name) {
+    if (!path_or_name) return false;
+    size_t n = 0;
+    size_t start = 0;
+    while (path_or_name[n] != '\0') {
+        if (path_or_name[n] == '\\' || path_or_name[n] == '/') start = n + 1;
+        if (++n > 260) return false;
+    }
+    const char* q = path_or_name + start;
+    size_t qlen = n - start;
+    if (qlen == 0) return false;
+    for (const auto& slot : g_hidden_names) {
+        size_t cur = slot.len.load(std::memory_order_acquire);
+        if (cur != 0 && eq_ci_aw(q, qlen, slot.name, cur)) return true;
+    }
+    return false;
 }
 
 } // namespace state

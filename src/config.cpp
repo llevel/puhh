@@ -36,7 +36,7 @@ std::atomic<uint32_t> g_bits{DEFAULT_BITS};
 std::atomic<bool> g_has_seed{false};
 std::atomic<uint32_t> g_hwid_seed{0};
 std::atomic<bool> g_ini_loaded{false};
-wchar_t g_module_dll[260] = L"module.dll";
+wchar_t g_module_dll[1024] = L"module.dll";
 wchar_t g_self_dll_name[260] = L"";
 INIT_ONCE g_once = INIT_ONCE_STATIC_INIT;
 
@@ -117,7 +117,7 @@ bool reg_bool(const wchar_t* value, bool& out) {
 
 void set_module_dll_w(ConfigValues& out, const wchar_t* val, size_t len) {
     trim_wide(val, len);
-    if (len == 0 || len >= 260) return;
+    if (len == 0 || len >= 1024) return;
     std::memcpy(out.module_dll, val, len * sizeof(wchar_t));
     out.module_dll[len] = L'\0';
 }
@@ -142,10 +142,10 @@ void apply_ini_kv(ConfigValues& out, const char* key, size_t klen, const char* v
         vlen -= 2;
     }
 
-    wchar_t wval[260]{};
+    wchar_t wval[1024]{};
     int wlen = 0;
     if (vlen > 0) {
-        wlen = MultiByteToWideChar(CP_UTF8, 0, val, static_cast<int>(vlen), wval, 259);
+        wlen = MultiByteToWideChar(CP_UTF8, 0, val, static_cast<int>(vlen), wval, 1023);
         if (wlen <= 0) return;
         wval[wlen] = L'\0';
     }
@@ -261,9 +261,9 @@ BOOL CALLBACK init_once_cb(PINIT_ONCE, PVOID, PVOID*) {
         if (env_bool(k.env, val)) set_bit(v.bits, k.mask, val);
     }
 
-    wchar_t ebuf[260]{};
+    wchar_t ebuf[1024]{};
     size_t elen = 0;
-    if (env_str(L"EMU_MODULE_DLL", ebuf, 260, elen)) {
+    if (env_str(L"EMU_MODULE_DLL", ebuf, 1024, elen)) {
         set_module_dll_w(v, ebuf, elen);
     }
     if (env_str(L"EMU_HWID_SEED", ebuf, 260, elen)) {
@@ -461,6 +461,33 @@ uint32_t hwid_seed() {
 }
 bool ini_loaded() {
     return g_ini_loaded.load(std::memory_order_acquire);
+}
+
+std::vector<std::wstring> parse_module_list(const wchar_t* spec) {
+    std::vector<std::wstring> out;
+    if (!spec || spec[0] == L'\0') return out;
+    size_t len = wcslen(spec);
+    size_t pos = 0;
+    while (pos < len) {
+        size_t sep = pos;
+        while (sep < len && spec[sep] != L',' && spec[sep] != L';') {
+            ++sep;
+        }
+        const wchar_t* item = spec + pos;
+        size_t ilen = sep - pos;
+        trim_wide(item, ilen);
+        if (ilen >= 2 && ((item[0] == L'"' && item[ilen - 1] == L'"') ||
+                          (item[0] == L'\'' && item[ilen - 1] == L'\''))) {
+            ++item;
+            ilen -= 2;
+            trim_wide(item, ilen);
+        }
+        if (ilen > 0) {
+            out.emplace_back(item, ilen);
+        }
+        pos = (sep < len) ? (sep + 1) : len;
+    }
+    return out;
 }
 
 } // namespace config

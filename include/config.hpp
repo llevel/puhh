@@ -1,6 +1,8 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
+#include <vector>
 
 namespace config {
 
@@ -26,7 +28,7 @@ struct ConfigValues {
     uint32_t bits = 0;
     bool has_hwid_seed = false;
     uint32_t hwid_seed = 0;
-    wchar_t module_dll[260]{};
+    wchar_t module_dll[1024]{};
     bool ini_loaded = false;
 };
 
@@ -54,5 +56,6 @@ bool parse_bool_str(const wchar_t* buf, size_t len, bool& out);
 bool parse_seed_str(const wchar_t* buf, size_t len, uint32_t& out);
 void init_defaults(ConfigValues& out);
 void parse_ini_text(const char* data, size_t len, ConfigValues& out);
+std::vector<std::wstring> parse_module_list(const wchar_t* spec);
 
 } // namespace config

@@ -12,7 +12,9 @@
 #include "violation.hpp"
 
 #include <atomic>
+#include <cstdio>
 #include <cstring>
+#include <string>
 
 namespace init {
 
@@ -79,57 +81,125 @@ bool is_abs_path(const wchar_t* p, size_t len) {
     return p[0] == L'\\' && p[1] == L'\\';
 }
 
-DWORD WINAPI lod(LPVOID) {
-    const wchar_t* mod_cfg = config::module_dll();
-    size_t mod_len = wcslen(mod_cfg);
-    std::vector<wchar_t> full;
-    if (is_abs_path(mod_cfg, mod_len)) {
-        full.assign(mod_cfg, mod_cfg + mod_len + 1);
-    } else {
-        size_t dlen = 0;
-        const wchar_t* d = state::dir(dlen);
-        full = util::path(d, dlen, mod_cfg, mod_len);
+bool has_path_ci(const std::vector<std::wstring>& list, const std::wstring& p) {
+    for (const auto& item : list) {
+        if (_wcsicmp(item.c_str(), p.c_str()) == 0) return true;
     }
-    if (full.empty() || full.size() >= MAX_PATH) {
+    return false;
+}
+
+void collect_module_paths(std::vector<std::wstring>& out) {
+    size_t dlen = 0;
+    const wchar_t* d = state::dir(dlen);
+
+    for (const auto& entry : config::parse_module_list(config::module_dll())) {
+        std::wstring full_s;
+        if (is_abs_path(entry.c_str(), entry.size())) {
+            full_s = entry;
+        } else {
+            auto joined = util::path(d, dlen, entry.c_str(), entry.size());
+            if (!joined.empty()) full_s.assign(joined.data());
+        }
+        if (!full_s.empty() && full_s.size() < MAX_PATH && !has_path_ci(out, full_s)) {
+            out.push_back(full_s);
+        }
+    }
+
+    if (d && dlen > 0) {
+        auto mod_dir = util::path(d, dlen, L"modules", 7);
+        if (!mod_dir.empty()) {
+            size_t mdlen = wcslen(mod_dir.data());
+            auto pat = util::path(mod_dir.data(), mdlen, L"*.dll", 5);
+            if (!pat.empty() && pat.size() < MAX_PATH) {
+                WIN32_FIND_DATAW fd{};
+                HANDLE hf = FindFirstFileW(pat.data(), &fd);
+                if (hf != INVALID_HANDLE_VALUE) {
+                    do {
+                        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) continue;
+                        auto fpath = util::path(mod_dir.data(), mdlen, fd.cFileName, wcslen(fd.cFileName));
+                        if (!fpath.empty() && fpath.size() < MAX_PATH) {
+                            std::wstring full_s(fpath.data());
+                            if (!has_path_ci(out, full_s)) {
+                                out.push_back(full_s);
+                            }
+                        }
+                    } while (FindNextFileW(hf, &fd));
+                    FindClose(hf);
+                }
+            }
+        }
+    }
+}
+
+DWORD WINAPI lod(LPVOID) {
+    std::vector<std::wstring> paths;
+    collect_module_paths(paths);
+    if (paths.empty()) {
         detlog::fatal("LODR FAIL no module path");
         detlog::set_module_status("bad_path", ERROR_BAD_PATHNAME);
         detlog::write_status("OK", 0, "module path invalid");
         return 0;
     }
-    DWORD err = 0;
-    if (!module_file_present(full.data(), err)) {
-        detlog::fatal_fmt("LODR FAIL module missing err=%lu", err);
-        detlog::set_module_status("missing", err);
+
+    std::vector<std::wstring> existing;
+    DWORD last_err = 0;
+    for (const auto& p : paths) {
+        DWORD err = 0;
+        if (module_file_present(p.c_str(), err)) {
+            state::add_hidden_name(p.c_str());
+            existing.push_back(p);
+        } else {
+            last_err = err;
+            detlog::fatal_fmt("LODR FAIL module missing err=%lu", err);
+        }
+    }
+
+    if (existing.empty()) {
+        detlog::set_module_status("missing", last_err);
         detlog::write_status("OK", 0, "module dll missing");
         return 0;
     }
+
     Sleep(5000);
-    HMODULE mod = LoadLibraryW(full.data());
-    if (!mod) {
-        DWORD load_err = GetLastError();
-        detlog::fatal_fmt("LODR FAIL LoadLibraryW err=%lu", load_err);
-        detlog::set_module_status("load_failed", load_err);
-        detlog::write_status("OK", 0, "module load failed");
-        return 0;
-    }
-    detlog::trace_fmt("lod: module=%p", mod);
-    if (config::stealth()) {
-        hide_module(mod);
-        uintptr_t hbase = 0;
-        size_t hsize = 0;
-        state::hidden_module(hbase, hsize);
-        bool in_peb = peb_has_module(reinterpret_cast<uintptr_t>(mod));
-        if (hbase != reinterpret_cast<uintptr_t>(mod) || hsize == 0 || in_peb) {
-            detlog::fatal_fmt("LODR FAIL hide module=%p base=0x%llX size=0x%zX peb=%d", mod,
-                              static_cast<unsigned long long>(hbase), hsize, in_peb ? 1 : 0);
-            detlog::set_module_status("hide_failed", 0);
-            detlog::write_status("OK", 0, "module hide failed");
-            return 0;
+
+    size_t loaded_cnt = 0;
+    for (const auto& p : existing) {
+        HMODULE mod = LoadLibraryW(p.c_str());
+        if (!mod) {
+            last_err = GetLastError();
+            detlog::fatal_fmt("LODR FAIL LoadLibraryW err=%lu", last_err);
+            continue;
         }
-        detlog::trace_fmt("lod: hidden base=0x%llX size=0x%zX", static_cast<unsigned long long>(hbase), hsize);
+        detlog::trace_fmt("lod: module=%p", mod);
+        if (config::stealth()) {
+            hide_module(mod);
+            uintptr_t hbase = 0;
+            size_t hsize = 0;
+            state::hidden_module(hbase, hsize);
+            bool in_peb = peb_has_module(reinterpret_cast<uintptr_t>(mod));
+            if (hbase != reinterpret_cast<uintptr_t>(mod) || hsize == 0 || in_peb) {
+                detlog::fatal_fmt("LODR FAIL hide module=%p base=0x%llX size=0x%zX peb=%d", mod,
+                                  static_cast<unsigned long long>(hbase), hsize, in_peb ? 1 : 0);
+                continue;
+            }
+            detlog::trace_fmt("lod: hidden base=0x%llX size=0x%zX", static_cast<unsigned long long>(hbase), hsize);
+        }
+        ++loaded_cnt;
     }
-    detlog::set_module_status("loaded", 0);
-    detlog::write_status("OK", 0, "module loaded");
+
+    if (loaded_cnt == 0) {
+        detlog::set_module_status("load_failed", last_err);
+        detlog::write_status("OK", 0, "module load failed");
+    } else if (paths.size() == 1 && loaded_cnt == 1) {
+        detlog::set_module_status("loaded", 0);
+        detlog::write_status("OK", 0, "module loaded");
+    } else {
+        char st[32]{};
+        std::snprintf(st, sizeof(st), "%s (%zu/%zu)",
+                      (loaded_cnt == paths.size()) ? "loaded" : "partial", loaded_cnt, paths.size());
+        detlog::set_module_status(st, last_err);
+        detlog::write_status("OK", 0, "modules processed");
+    }
     return 0;
 }
 
