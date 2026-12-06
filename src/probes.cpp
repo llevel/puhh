@@ -45,6 +45,10 @@ using CreateMapAFn = HANDLE(WINAPI*)(HANDLE, LPSECURITY_ATTRIBUTES, DWORD, DWORD
 using CreateMapWFn = HANDLE(WINAPI*)(HANDLE, LPSECURITY_ATTRIBUTES, DWORD, DWORD, DWORD, LPCWSTR);
 using OpenSyncAFn = HANDLE(WINAPI*)(DWORD, BOOL, LPCSTR);
 using OpenSyncWFn = HANDLE(WINAPI*)(DWORD, BOOL, LPCWSTR);
+using FindWinWFn = HWND(WINAPI*)(LPCWSTR, LPCWSTR);
+using FindWinExWFn = HWND(WINAPI*)(HWND, HWND, LPCWSTR, LPCWSTR);
+using FindWinAFn = HWND(WINAPI*)(LPCSTR, LPCSTR);
+using FindWinExAFn = HWND(WINAPI*)(HWND, HWND, LPCSTR, LPCSTR);
 using CapBtFn = USHORT(WINAPI*)(ULONG, ULONG, PVOID*, PULONG);
 using Tick64Fn = ULONGLONG(WINAPI*)();
 using QpcFn = BOOL(WINAPI*)(LARGE_INTEGER*);
@@ -114,6 +118,10 @@ std::atomic<void*> g_open_mtx_a{nullptr};
 std::atomic<void*> g_open_mtx_w{nullptr};
 std::atomic<void*> g_open_map_a{nullptr};
 std::atomic<void*> g_open_map_w{nullptr};
+std::atomic<void*> g_find_win_w{nullptr};
+std::atomic<void*> g_find_win_exw{nullptr};
+std::atomic<void*> g_find_win_a{nullptr};
+std::atomic<void*> g_find_win_exa{nullptr};
 std::atomic<void*> g_capbt{nullptr};
 std::atomic<void*> g_tick{nullptr};
 std::atomic<void*> g_qpc{nullptr};
@@ -692,6 +700,61 @@ HANDLE WINAPI open_map_w(DWORD access, BOOL inherit, LPCWSTR name) {
     return fn ? fn(access, inherit, isolate_name_w(name, buf)) : nullptr;
 }
 
+bool is_other_roblox_window(HWND hwnd) {
+    if (!hwnd) return false;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid == 0 || pid == GetCurrentProcessId()) return false;
+    wchar_t cls[64]{};
+    wchar_t title[64]{};
+    GetClassNameW(hwnd, cls, 64);
+    GetWindowTextW(hwnd, title, 64);
+    return _wcsicmp(cls, L"WINDOWSCLIENT") == 0 || _wcsicmp(title, L"Roblox") == 0 ||
+           std::wcsstr(cls, L"Roblox") != nullptr || std::wcsstr(title, L"Roblox") != nullptr;
+}
+
+HWND WINAPI find_win_w(LPCWSTR cls, LPCWSTR title) {
+    auto fn = reinterpret_cast<FindWinWFn>(g_find_win_w.load(std::memory_order_acquire));
+    HWND r = fn ? fn(cls, title) : nullptr;
+    if (config::multi_instance() && is_other_roblox_window(r)) {
+        SetLastError(ERROR_FILE_NOT_FOUND);
+        return nullptr;
+    }
+    return r;
+}
+
+HWND WINAPI find_win_exw(HWND parent, HWND child, LPCWSTR cls, LPCWSTR title) {
+    auto fn = reinterpret_cast<FindWinExWFn>(g_find_win_exw.load(std::memory_order_acquire));
+    HWND r = fn ? fn(parent, child, cls, title) : nullptr;
+    if (config::multi_instance()) {
+        while (r && is_other_roblox_window(r)) {
+            r = fn(parent, r, cls, title);
+        }
+    }
+    return r;
+}
+
+HWND WINAPI find_win_a(LPCSTR cls, LPCSTR title) {
+    auto fn = reinterpret_cast<FindWinAFn>(g_find_win_a.load(std::memory_order_acquire));
+    HWND r = fn ? fn(cls, title) : nullptr;
+    if (config::multi_instance() && is_other_roblox_window(r)) {
+        SetLastError(ERROR_FILE_NOT_FOUND);
+        return nullptr;
+    }
+    return r;
+}
+
+HWND WINAPI find_win_exa(HWND parent, HWND child, LPCSTR cls, LPCSTR title) {
+    auto fn = reinterpret_cast<FindWinExAFn>(g_find_win_exa.load(std::memory_order_acquire));
+    HWND r = fn ? fn(parent, child, cls, title) : nullptr;
+    if (config::multi_instance()) {
+        while (r && is_other_roblox_window(r)) {
+            r = fn(parent, r, cls, title);
+        }
+    }
+    return r;
+}
+
 uint64_t smooth_atomic_clock(std::atomic<uint64_t>& prev_real_a, std::atomic<uint64_t>& prev_virt_a, uint64_t cur_real,
                              uint64_t max_jump, uint64_t clamp_step) {
     uint64_t pr = prev_real_a.load(std::memory_order_acquire);
@@ -1043,6 +1106,10 @@ bool hook(const char* name, void* real, void** out) {
         {"OpenMutexW", g_open_mtx_w, reinterpret_cast<void*>(&open_mtx_w)},
         {"OpenFileMappingA", g_open_map_a, reinterpret_cast<void*>(&open_map_a)},
         {"OpenFileMappingW", g_open_map_w, reinterpret_cast<void*>(&open_map_w)},
+        {"FindWindowW", g_find_win_w, reinterpret_cast<void*>(&find_win_w)},
+        {"FindWindowExW", g_find_win_exw, reinterpret_cast<void*>(&find_win_exw)},
+        {"FindWindowA", g_find_win_a, reinterpret_cast<void*>(&find_win_a)},
+        {"FindWindowExA", g_find_win_exa, reinterpret_cast<void*>(&find_win_exa)},
         {"RtlCaptureStackBackTrace", g_capbt, reinterpret_cast<void*>(&cap_bt)},
         {"GetTickCount64", g_tick, reinterpret_cast<void*>(&tick)},
         {"QueryPerformanceCounter", g_qpc, reinterpret_cast<void*>(&qpc)},
@@ -1116,6 +1183,10 @@ uintptr_t wrapper_for(const char* symbol) {
         {"OpenMutexW", reinterpret_cast<void*>(&open_mtx_w)},
         {"OpenFileMappingA", reinterpret_cast<void*>(&open_map_a)},
         {"OpenFileMappingW", reinterpret_cast<void*>(&open_map_w)},
+        {"FindWindowW", reinterpret_cast<void*>(&find_win_w)},
+        {"FindWindowExW", reinterpret_cast<void*>(&find_win_exw)},
+        {"FindWindowA", reinterpret_cast<void*>(&find_win_a)},
+        {"FindWindowExA", reinterpret_cast<void*>(&find_win_exa)},
         {"RtlCaptureStackBackTrace", reinterpret_cast<void*>(&cap_bt)},
         {"GetTickCount64", reinterpret_cast<void*>(&tick)},
         {"QueryPerformanceCounter", reinterpret_cast<void*>(&qpc)},
