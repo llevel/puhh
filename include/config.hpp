@@ -21,6 +21,9 @@ inline constexpr bool VIOLATION_ENABLE = true;
 inline constexpr bool STATUS_FILE = true;
 inline constexpr bool MULTI_INSTANCE = true;
 inline constexpr bool IAT_CLEAN = true;
+// Environment switches name every bit the same way, so one list serves the
+// compiled defaults, the registry, emu.ini and the environment.
+inline constexpr bool WIN_CRASH_DIALOG = true;
 
 inline constexpr wchar_t MODULE_DLL[] = L"module.dll";
 inline constexpr wchar_t INI_FILE[] = L"emu.ini";
@@ -47,6 +50,7 @@ bool stealth();
 bool status_file();
 bool multi_instance();
 bool iat_clean();
+bool win_crash_dialog();
 const wchar_t* module_dll();
 const wchar_t* self_dll_name();
 bool has_hwid_seed();

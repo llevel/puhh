@@ -64,6 +64,15 @@ bool peb_has_module(uintptr_t base) {
     return list_has_base(reinterpret_cast<LIST_ENTRY*>(ldr + 0x10), base);
 }
 
+// Offsets inside LDR_DATA_TABLE_ENTRY as x64 ntdll lays it out.
+constexpr uintptr_t LDR_ENTRY_DLL_BASE = 0x30;
+constexpr uintptr_t LDR_ENTRY_ENTRY_POINT = 0x38;
+constexpr uintptr_t LDR_ENTRY_SIZE_OF_IMAGE = 0x40;
+constexpr uintptr_t LDR_DATA_IN_LOAD_ORDER = 0x10;
+
+using LdrpModuleEntryFn = uintptr_t(WINAPI*)(uintptr_t ldr, PVOID dll_name, PVOID file_name, PVOID flags);
+using LdrGetHandleFn = NTSTATUS(WINAPI*)(PWSTR name, PULONG flags, PVOID path, PHANDLE out);
+
 bool module_file_present(const wchar_t* path, DWORD& err_out) {
     HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
                            FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -188,10 +197,18 @@ DWORD WINAPI lod(LPVOID) {
             uintptr_t hbase = 0;
             size_t hsize = 0;
             state::hidden_module(hbase, hsize);
+            // hide_module covers the header of what the loader mapped. A module
+            // that builds its own view leaves more of itself mapped than that,
+            // and so does every other helper we load beside it. Sweep them all:
+            // one module left visible spoils the chain the rest of them built.
+            size_t swept = 0;
+            for (const auto& other : existing) {
+                if (state::register_image(other.c_str())) ++swept;
+            }
             bool in_peb = peb_has_module(reinterpret_cast<uintptr_t>(mod));
             if (hbase != reinterpret_cast<uintptr_t>(mod) || hsize == 0 || in_peb) {
-                detlog::fatal_fmt("LODR FAIL hide module=%p base=0x%llX size=0x%zX peb=%d", mod,
-                                  static_cast<unsigned long long>(hbase), hsize, in_peb ? 1 : 0);
+                detlog::fatal_fmt("LODR FAIL hide module=%p base=0x%llX size=0x%zX peb=%d swept=%zu", mod,
+                                  static_cast<unsigned long long>(hbase), hsize, in_peb ? 1 : 0, swept);
                 continue;
             }
             detlog::trace_fmt("lod: hidden base=0x%llX size=0x%zX", static_cast<unsigned long long>(hbase), hsize);
@@ -213,6 +230,63 @@ DWORD WINAPI lod(LPVOID) {
         detlog::write_status("OK", 0, "modules processed");
     }
     return 0;
+}
+
+} // namespace
+
+bool shim_module_list() {
+    uint8_t* p = peb();
+    if (!p) return false;
+    uint8_t* ldr = *reinterpret_cast<uint8_t* const*>(p + 0x18);
+    if (!ldr) return false;
+
+    uintptr_t self = reinterpret_cast<uintptr_t>(state::this_module());
+    uintptr_t hidden_base = 0;
+    size_t hidden_size = 0;
+    state::hidden_module(hidden_base, hidden_size);
+    if (hidden_size == 0) return false;
+
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    if (!ntdll) return false;
+    auto ldrp_load = reinterpret_cast<LdrpModuleEntryFn>(GetProcAddress(ntdll, "LdrpLoadDll"));
+    auto get_handle = reinterpret_cast<LdrGetHandleFn>(GetProcAddress(ntdll, "LdrGetDllHandle"));
+    if (!ldrp_load || !get_handle) return false;
+
+    wchar_t self_path[MAX_PATH]{};
+    DWORD n = GetModuleFileNameW(reinterpret_cast<HMODULE>(self), self_path, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) return false;
+
+    // Anchor on our own file, loaded through the path the client used. Its entry
+    // is still linked, so ntdll can find the list without scanning for us.
+    HANDLE anchor = nullptr;
+    ULONG flags = 0;
+    if (get_handle(nullptr, &flags, self_path, &anchor) != 0 || !anchor) return false;
+
+    // Loads through ntdll's own path so the new entry lands in the list we just
+    // unlinked ourselves from: the loader still holds its head, not our links.
+    uintptr_t added = ldrp_load(reinterpret_cast<uintptr_t>(ldr), self_path, self_path, nullptr);
+    if (added == 0) return false;
+
+    // The fresh entry inherits the name buffer of the module it replaced, so a
+    // lookup by name resolves to it and only its base gives us away. Rewrite the
+    // addresses; drop the unwind and export metadata that would point at us.
+    auto* entry = reinterpret_cast<uint8_t*>(added);
+    *reinterpret_cast<uintptr_t*>(entry + LDR_ENTRY_DLL_BASE) = hidden_base;
+    *reinterpret_cast<uintptr_t*>(entry + LDR_ENTRY_ENTRY_POINT) = 0;
+
+    // ntdll unloads from these entries later on. Keep them out of any later
+    // write: the allocation ntdll handed us belongs to us now.
+    state::add_hidden_region(reinterpret_cast<uintptr_t>(entry), LDR_ENTRY_SIZE_OF_IMAGE + 0x10);
+    return true;
+}
+
+namespace {
+
+// A crash must not pop the stock "program stopped working" box: it holds the
+// process open and the dialog is the first thing a user is told to close.
+void suppress_crash_dialog() {
+    if (config::win_crash_dialog()) return;
+    SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
 }
 
 bool set_dir_from_module() {
@@ -507,8 +581,12 @@ bool prep() {
 
     if (config::stealth()) {
         hide_module(static_cast<HMODULE>(state::this_module()));
+        // Without this the list ends at the entry before us and everything that
+        // walks it stops there: the client would see fewer modules than it loads.
+        shim_module_list();
     }
 
+    suppress_crash_dialog();
     SetUnhandledExceptionFilter(crash_filter);
     spawn_svc_report();
     detlog::start_debug_console();

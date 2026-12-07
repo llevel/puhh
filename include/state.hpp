@@ -17,6 +17,9 @@ uint32_t seed();
 void set_hidden_module(uintptr_t base, size_t size);
 void hidden_module(uintptr_t& base, size_t& size);
 void add_hidden_region(uintptr_t base, size_t size);
+// Resolves a loaded module and hides every page it occupies, whether it was
+// mapped from disk or by hand. Returns false when the module is not loaded.
+bool register_image(const wchar_t* path_or_region);
 bool is_hidden_addr(uintptr_t addr);
 bool is_hidden_base(uintptr_t base);
 void clear_hidden_regions();

@@ -185,6 +185,8 @@ void test_probes() {
     CHECK(probes::wrapper_for("NtGetNextThread") != 0);
     CHECK(probes::wrapper_for("SymGetModuleBase64") != 0);
     CHECK(probes::wrapper_for("ZwQueryInformationProcess") != 0);
+    CHECK(probes::wrapper_for("RegQueryValueExA") != 0);
+    CHECK(probes::wrapper_for("RegQueryValueExW") != 0);
     CHECK(probes::wrapper_for("NonExistent") == 0);
 
     CHECK(probes::smooth_timing_step(1000, 1016, 1000, 2000, 16) == 1016);

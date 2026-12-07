@@ -22,6 +22,8 @@ using VirtualQueryFn = SIZE_T(WINAPI*)(LPCVOID, PMEMORY_BASIC_INFORMATION, SIZE_
 using VirtualQueryExFn = SIZE_T(WINAPI*)(HANDLE, LPCVOID, PMEMORY_BASIC_INFORMATION, SIZE_T);
 using VirtualProtectFn = BOOL(WINAPI*)(LPVOID, SIZE_T, DWORD, PDWORD);
 using DebuggerFn = BOOL(WINAPI*)();
+using RegQueryFnA = LSTATUS(WINAPI*)(HKEY, LPCSTR, LPCSTR, LPDWORD, LPBYTE, LPDWORD);
+using RegQueryFnW = LSTATUS(WINAPI*)(HKEY, LPCWSTR, LPCWSTR, LPDWORD, LPBYTE, LPDWORD);
 using ProcAddrFn = FARPROC(WINAPI*)(HMODULE, LPCSTR);
 using ToolhelpFn = HANDLE(WINAPI*)(DWORD, DWORD);
 using EnumModFn = BOOL(WINAPI*)(HANDLE, HMODULE*, DWORD, LPDWORD);
@@ -109,6 +111,8 @@ std::atomic<void*> g_vqex{nullptr};
 std::atomic<void*> g_vp{nullptr};
 std::atomic<void*> g_dbg{nullptr};
 std::atomic<void*> g_gpa{nullptr};
+std::atomic<void*> g_reg_query_a{nullptr};
+std::atomic<void*> g_reg_query_w{nullptr};
 std::atomic<void*> g_snap{nullptr};
 std::atomic<void*> g_enum{nullptr};
 std::atomic<void*> g_mhw{nullptr};
@@ -317,6 +321,13 @@ SIZE_T WINAPI vq(LPCVOID addr, PMEMORY_BASIC_INFORMATION mbi, SIZE_T len) {
         mbi->State = MEM_FREE;
         mbi->Protect = PAGE_NOACCESS;
         mbi->Type = 0;
+        // A free region that runs to the top of the address space is a hole no
+        // scanner ever sees on a real process. Stop at the next page we can name.
+        MEMORY_BASIC_INFORMATION next{};
+        SIZE_T np = fn ? fn(reinterpret_cast<LPCVOID>(mbi->BaseAddress), &next, sizeof(next)) : 0;
+        if (np != 0 && next.RegionSize != 0) {
+            mbi->RegionSize = next.RegionSize;
+        }
         return r;
     }
     detlog::det(detlog::DetSource::Hyperion, detlog::DetKind::MemQuery, detlog::DetVerdict::Observed,
@@ -662,115 +673,117 @@ bool is_singleton_name_w(const wchar_t* name) {
            ends_with_ci_w_str(name, wlen, L".mtx") || ends_with_ci_w_str(name, wlen, L".shm");
 }
 
-const char* isolate_name_a(const char* name, char (&buf)[128]) {
+// A name too long to scope is used as it came: copying half of it into a fixed
+// buffer would hand the client a different object under the same prefix.
+const char* isolate_name_a(const char* name, char (&buf)[MAX_PATH]) {
     if (config::multi_instance() && is_singleton_name_a(name)) {
-        std::snprintf(buf, sizeof(buf), "%s_%lu", name, GetCurrentProcessId());
-        return buf;
+        int n = std::snprintf(buf, sizeof(buf), "%s_%lu", name, GetCurrentProcessId());
+        if (n > 0 && static_cast<size_t>(n) < sizeof(buf)) return buf;
     }
     return name;
 }
 
-const wchar_t* isolate_name_w(const wchar_t* name, wchar_t (&buf)[128]) {
+const wchar_t* isolate_name_w(const wchar_t* name, wchar_t (&buf)[MAX_PATH]) {
     if (config::multi_instance() && is_singleton_name_w(name)) {
-        swprintf_s(buf, L"%s_%lu", name, GetCurrentProcessId());
-        return buf;
+        int n = _snwprintf_s(buf, MAX_PATH, _TRUNCATE, L"%s_%lu", name, GetCurrentProcessId());
+        if (n > 0) return buf;
     }
     return name;
 }
 
 HANDLE WINAPI create_event_a(LPSECURITY_ATTRIBUTES sa, BOOL manual, BOOL initial, LPCSTR name) {
     auto fn = reinterpret_cast<CreateEventAFn>(g_create_ev_a.load(std::memory_order_acquire));
-    char buf[128]{};
+    char buf[MAX_PATH]{};
     return fn ? fn(sa, manual, initial, isolate_name_a(name, buf)) : nullptr;
 }
 
 HANDLE WINAPI create_event_w(LPSECURITY_ATTRIBUTES sa, BOOL manual, BOOL initial, LPCWSTR name) {
     auto fn = reinterpret_cast<CreateEventWFn>(g_create_ev_w.load(std::memory_order_acquire));
-    wchar_t buf[128]{};
+    wchar_t buf[MAX_PATH]{};
     return fn ? fn(sa, manual, initial, isolate_name_w(name, buf)) : nullptr;
 }
 
 HANDLE WINAPI create_mutex_a(LPSECURITY_ATTRIBUTES sa, BOOL owner, LPCSTR name) {
     auto fn = reinterpret_cast<CreateMutexAFn>(g_create_mtx_a.load(std::memory_order_acquire));
-    char buf[128]{};
+    char buf[MAX_PATH]{};
     return fn ? fn(sa, owner, isolate_name_a(name, buf)) : nullptr;
 }
 
 HANDLE WINAPI create_mutex_w(LPSECURITY_ATTRIBUTES sa, BOOL owner, LPCWSTR name) {
     auto fn = reinterpret_cast<CreateMutexWFn>(g_create_mtx_w.load(std::memory_order_acquire));
-    wchar_t buf[128]{};
+    wchar_t buf[MAX_PATH]{};
     return fn ? fn(sa, owner, isolate_name_w(name, buf)) : nullptr;
 }
 
 HANDLE WINAPI create_event_exa(LPSECURITY_ATTRIBUTES sa, LPCSTR name, DWORD flags, DWORD access) {
     auto fn = reinterpret_cast<CreateSyncExAFn>(g_create_ev_exa.load(std::memory_order_acquire));
-    char buf[128]{};
+    char buf[MAX_PATH]{};
     return fn ? fn(sa, isolate_name_a(name, buf), flags, access) : nullptr;
 }
 
 HANDLE WINAPI create_event_exw(LPSECURITY_ATTRIBUTES sa, LPCWSTR name, DWORD flags, DWORD access) {
     auto fn = reinterpret_cast<CreateSyncExWFn>(g_create_ev_exw.load(std::memory_order_acquire));
-    wchar_t buf[128]{};
+    wchar_t buf[MAX_PATH]{};
     return fn ? fn(sa, isolate_name_w(name, buf), flags, access) : nullptr;
 }
 
 HANDLE WINAPI create_mutex_exa(LPSECURITY_ATTRIBUTES sa, LPCSTR name, DWORD flags, DWORD access) {
     auto fn = reinterpret_cast<CreateSyncExAFn>(g_create_mtx_exa.load(std::memory_order_acquire));
-    char buf[128]{};
+    char buf[MAX_PATH]{};
     return fn ? fn(sa, isolate_name_a(name, buf), flags, access) : nullptr;
 }
 
 HANDLE WINAPI create_mutex_exw(LPSECURITY_ATTRIBUTES sa, LPCWSTR name, DWORD flags, DWORD access) {
     auto fn = reinterpret_cast<CreateSyncExWFn>(g_create_mtx_exw.load(std::memory_order_acquire));
-    wchar_t buf[128]{};
+    wchar_t buf[MAX_PATH]{};
     return fn ? fn(sa, isolate_name_w(name, buf), flags, access) : nullptr;
 }
 
 HANDLE WINAPI create_map_a(HANDLE file, LPSECURITY_ATTRIBUTES sa, DWORD prot, DWORD hi, DWORD lo, LPCSTR name) {
     auto fn = reinterpret_cast<CreateMapAFn>(g_create_map_a.load(std::memory_order_acquire));
-    char buf[128]{};
+    char buf[MAX_PATH]{};
     return fn ? fn(file, sa, prot, hi, lo, isolate_name_a(name, buf)) : nullptr;
 }
 
 HANDLE WINAPI create_map_w(HANDLE file, LPSECURITY_ATTRIBUTES sa, DWORD prot, DWORD hi, DWORD lo, LPCWSTR name) {
     auto fn = reinterpret_cast<CreateMapWFn>(g_create_map_w.load(std::memory_order_acquire));
-    wchar_t buf[128]{};
+    wchar_t buf[MAX_PATH]{};
     return fn ? fn(file, sa, prot, hi, lo, isolate_name_w(name, buf)) : nullptr;
 }
 
 HANDLE WINAPI open_ev_a(DWORD access, BOOL inherit, LPCSTR name) {
     auto fn = reinterpret_cast<OpenSyncAFn>(g_open_ev_a.load(std::memory_order_acquire));
-    char buf[128]{};
+    char buf[MAX_PATH]{};
     return fn ? fn(access, inherit, isolate_name_a(name, buf)) : nullptr;
 }
 
 HANDLE WINAPI open_ev_w(DWORD access, BOOL inherit, LPCWSTR name) {
     auto fn = reinterpret_cast<OpenSyncWFn>(g_open_ev_w.load(std::memory_order_acquire));
-    wchar_t buf[128]{};
+    wchar_t buf[MAX_PATH]{};
     return fn ? fn(access, inherit, isolate_name_w(name, buf)) : nullptr;
 }
 
 HANDLE WINAPI open_mtx_a(DWORD access, BOOL inherit, LPCSTR name) {
     auto fn = reinterpret_cast<OpenSyncAFn>(g_open_mtx_a.load(std::memory_order_acquire));
-    char buf[128]{};
+    char buf[MAX_PATH]{};
     return fn ? fn(access, inherit, isolate_name_a(name, buf)) : nullptr;
 }
 
 HANDLE WINAPI open_mtx_w(DWORD access, BOOL inherit, LPCWSTR name) {
     auto fn = reinterpret_cast<OpenSyncWFn>(g_open_mtx_w.load(std::memory_order_acquire));
-    wchar_t buf[128]{};
+    wchar_t buf[MAX_PATH]{};
     return fn ? fn(access, inherit, isolate_name_w(name, buf)) : nullptr;
 }
 
 HANDLE WINAPI open_map_a(DWORD access, BOOL inherit, LPCSTR name) {
     auto fn = reinterpret_cast<OpenSyncAFn>(g_open_map_a.load(std::memory_order_acquire));
-    char buf[128]{};
+    char buf[MAX_PATH]{};
     return fn ? fn(access, inherit, isolate_name_a(name, buf)) : nullptr;
 }
 
 HANDLE WINAPI open_map_w(DWORD access, BOOL inherit, LPCWSTR name) {
     auto fn = reinterpret_cast<OpenSyncWFn>(g_open_map_w.load(std::memory_order_acquire));
-    wchar_t buf[128]{};
+    wchar_t buf[MAX_PATH]{};
     return fn ? fn(access, inherit, isolate_name_w(name, buf)) : nullptr;
 }
 
@@ -1135,6 +1148,69 @@ DWORD WINAPI mod_file_w(HMODULE mod, LPWSTR buf, DWORD size) {
     return fn ? fn(mod, buf, size) : 0;
 }
 
+// MachineGuid is the hardware fingerprint the client reads straight out of the
+// registry. Nothing else in the tree needs the real one, so hand out ours.
+void spoof_guid_a(uint8_t* buf, size_t cap) {
+    if (!buf || cap < 37) return;
+    uint8_t hex[32]{};
+    uint32_t s = state::seed() ^ 0x7F4A7C15u;
+    for (size_t i = 0; i < 16; ++i) {
+        if ((i & 3) == 0) util::xors(s);
+        hex[i] = static_cast<uint8_t>(s >> ((i & 3) * 8));
+    }
+    hex[6] = static_cast<uint8_t>((hex[6] & 0x0F) | 0x40);
+    hex[8] = static_cast<uint8_t>((hex[8] & 0x3F) | 0x80);
+
+    static constexpr char digits[] = "0123456789abcdef";
+    size_t n = 0;
+    for (size_t i = 0; i < 16; ++i) {
+        if (i == 4 || i == 6 || i == 8 || i == 10) buf[n++] = '-';
+        buf[n++] = static_cast<uint8_t>(digits[hex[i] >> 4]);
+        buf[n++] = static_cast<uint8_t>(digits[hex[i] & 0x0F]);
+    }
+    buf[n] = 0;
+}
+LSTATUS WINAPI reg_query_a(HKEY key, LPCSTR sub, LPCSTR name, LPDWORD type, LPBYTE data, LPDWORD size) {
+    if (config::stealth() && name && hwid::is_guid_key_a(name) && data && size) {
+        DWORD cap = *size;
+        if (cap >= 37) {
+            uint8_t tmp[40]{};
+            spoof_guid_a(tmp, sizeof(tmp));
+            size_t n = 0;
+            while (n < sizeof(tmp) && tmp[n] != '\0') ++n;
+            if (n + 1 <= cap) {
+                std::memcpy(data, tmp, n + 1);
+                *size = static_cast<DWORD>(n + 1);
+                return ERROR_SUCCESS;
+            }
+        }
+    }
+    auto fn = reinterpret_cast<RegQueryFnA>(g_reg_query_a.load(std::memory_order_acquire));
+    return fn ? fn(key, sub, name, type, data, size) : ERROR_FILE_NOT_FOUND;
+}
+
+LSTATUS WINAPI reg_query_w(HKEY key, LPCWSTR sub, LPCWSTR name, LPDWORD type, LPBYTE data, LPDWORD size) {
+    if (config::stealth() && name && hwid::is_guid_key_w(name) && data && size) {
+        DWORD cap = *size;
+        if (cap >= 37 * sizeof(wchar_t)) {
+            uint8_t tmp[40]{};
+            spoof_guid_a(tmp, sizeof(tmp));
+            size_t n = 0;
+            while (n < sizeof(tmp) && tmp[n] != '\0') ++n;
+            if ((n + 1) * sizeof(wchar_t) <= cap) {
+                auto* out = reinterpret_cast<wchar_t*>(data);
+                for (size_t i = 0; i <= n; ++i) {
+                    out[i] = static_cast<wchar_t>(tmp[i]);
+                }
+                *size = static_cast<DWORD>((n + 1) * sizeof(wchar_t));
+                return ERROR_SUCCESS;
+            }
+        }
+    }
+    auto fn = reinterpret_cast<RegQueryFnW>(g_reg_query_w.load(std::memory_order_acquire));
+    return fn ? fn(key, sub, name, type, data, size) : ERROR_FILE_NOT_FOUND;
+}
+
 DWORD WINAPI mod_file_a(HMODULE mod, LPSTR buf, DWORD size) {
     if (config::stealth() && mod && state::is_hidden_base(reinterpret_cast<uintptr_t>(mod))) {
         SetLastError(ERROR_MOD_NOT_FOUND);
@@ -1376,6 +1452,8 @@ bool hook(const char* name, void* real, void** out) {
         {"VirtualProtect", g_vp, reinterpret_cast<void*>(&vp)},
         {"IsDebuggerPresent", g_dbg, reinterpret_cast<void*>(&dbg)},
         {"GetProcAddress", g_gpa, reinterpret_cast<void*>(&gpa)},
+        {"RegQueryValueExA", g_reg_query_a, reinterpret_cast<void*>(&reg_query_a)},
+        {"RegQueryValueExW", g_reg_query_w, reinterpret_cast<void*>(&reg_query_w)},
         {"CreateToolhelp32Snapshot", g_snap, reinterpret_cast<void*>(&snap)},
         {"K32EnumProcessModules", g_enum, reinterpret_cast<void*>(&enum_mods)},
         {"EnumProcessModules", g_enum, reinterpret_cast<void*>(&enum_mods)},
@@ -1483,6 +1561,8 @@ uintptr_t wrapper_for(const char* symbol) {
         {"VirtualProtect", reinterpret_cast<void*>(&vp)},
         {"IsDebuggerPresent", reinterpret_cast<void*>(&dbg)},
         {"GetProcAddress", reinterpret_cast<void*>(&gpa)},
+        {"RegQueryValueExA", reinterpret_cast<void*>(&g_reg_query_a)},
+        {"RegQueryValueExW", reinterpret_cast<void*>(&g_reg_query_w)},
         {"CreateToolhelp32Snapshot", reinterpret_cast<void*>(&snap)},
         {"K32EnumProcessModules", reinterpret_cast<void*>(&enum_mods)},
         {"EnumProcessModules", reinterpret_cast<void*>(&enum_mods)},
