@@ -1,5 +1,7 @@
 #include "state.hpp"
 
+#include "win.hpp"
+
 #include <algorithm>
 #include <atomic>
 #include <cstring>
@@ -149,6 +151,43 @@ bool is_hidden_addr(uintptr_t addr) {
         }
     }
     return false;
+}
+
+bool register_image(const wchar_t* path_or_region) {
+    if (!path_or_region) return false;
+
+    size_t in_use = 0;
+    for (const auto& r : g_hidden_regions) {
+        if (r.size.load(std::memory_order_acquire) != 0) ++in_use;
+    }
+    if (in_use >= MAX_HIDDEN_REGIONS) return false;
+
+    uintptr_t base = reinterpret_cast<uintptr_t>(GetModuleHandleW(path_or_region));
+    if (base == 0) return false;
+
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0) return false;
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return false;
+
+    size_t span = nt->OptionalHeader.SizeOfImage;
+    if (span == 0) return false;
+
+    // A module mapped from disk leaves its file view at the mapped base; a module
+    // mapped by hand only shows an unbacked MEM_COMMIT there. Both are covered.
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (VirtualQuery(reinterpret_cast<LPCVOID>(base), &mbi, sizeof(mbi)) != 0) {
+        if (mbi.Type == MEM_IMAGE) {
+            span = mbi.RegionSize;
+        } else {
+            add_hidden_region(base, span);
+        }
+    }
+
+    // One gap is enough for both layouts: the header sits at the base, the code
+    // and data follow, and the first unmapped page after the image is the end.
+    add_hidden_region(base, span);
+    return true;
 }
 
 bool is_hidden_base(uintptr_t base) {

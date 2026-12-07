@@ -411,6 +411,19 @@ void set_once(std::atomic<void*>& slot, uintptr_t real) {
 
 } // namespace
 
+bool is_guid_key_a(const char* name) {
+    size_t n = 0;
+    if (!name) return false;
+    while (name[n] != '\0') {
+        if (++n > 32) return false;
+    }
+    return eq_ignore_case(name, n, "MachineGuid", 11) || eq_ignore_case(name, n, "HwProfileGuid", 13);
+}
+
+bool is_guid_key_w(const wchar_t* name) {
+    return wstr_eq_ignore_case(name, "MachineGuid") || wstr_eq_ignore_case(name, "HwProfileGuid");
+}
+
 uint32_t derive_seed(const uint8_t* tag, size_t tag_len, const uint8_t* material, size_t mat_len) {
     uint64_t hash = 0xcbf29ce484222325ULL;
     for (size_t i = 0; i < tag_len; ++i) {

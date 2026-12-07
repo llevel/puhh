@@ -18,5 +18,5 @@ Output: `build\RobloxPlayerBeta.dll` (embeds `assets\payload.zst` as `RCDATA 101
 
 ## Config & Diagnostics
 
-- **`emu.ini`** (next to DLL): runtime toggles (`debug_console`, `debug_log`, `status_file`, `stealth`, `rotate_hwid`, `hwid_seed`, `module_dll`, `load_module`, `tls_enable`, `violation_enable`). Precedence: defaults `<` Registry `<` `emu.ini` `<` `EMU_*` env vars.
+- **`emu.ini`** (next to DLL): runtime toggles (`debug_console`, `debug_log`, `status_file`, `stealth`, `rotate_hwid`, `hwid_seed`, `module_dll`, `load_module`, `tls_enable`, `violation_enable`, `multi_instance`, `iat_clean`, `win_crash_dialog`). Precedence: defaults `<` Registry `<` `emu.ini` `<` `EMU_*` env vars.
 - **`emu_status.txt`**: written next to DLL on init/crash/failure when `status_file = true`.
