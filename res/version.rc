@@ -13,12 +13,12 @@ BEGIN
     BEGIN
       VALUE "CompanyName", "Roblox Corporation"
       VALUE "FileDescription", "Roblox Player"
-      VALUE "FileVersion", "0.749.0.7491426"
+      VALUE "FileVersion", "0.750.0.7502041"
       VALUE "InternalName", "RobloxPlayerBeta.dll"
       VALUE "LegalCopyright", "Copyright (C) Roblox Corporation. All rights reserved."
       VALUE "OriginalFilename", "RobloxPlayerBeta.dll"
       VALUE "ProductName", "Roblox"
-      VALUE "ProductVersion", "0.749.0.7491426"
+      VALUE "ProductVersion", "0.750.0.7502041"
     END
   END
   BLOCK "VarFileInfo"
